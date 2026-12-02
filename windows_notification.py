@@ -68,3 +68,22 @@ def claim_widget_instance() -> bool:
         return False
     atexit.register(close_handle, handle)
     return True
+
+
+def focus_existing_window(title: str = "Agent Quotas") -> bool:
+    user = ctypes.windll.user32
+    user.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    user.FindWindowW.restype = wintypes.HWND
+    user.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user.ShowWindow.restype = wintypes.BOOL
+    user.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user.SetForegroundWindow.restype = wintypes.BOOL
+
+    hwnd = user.FindWindowW(None, title)
+    if not hwnd:
+        return False
+    sw_show, sw_restore = 5, 9
+    user.ShowWindow(hwnd, sw_show)
+    user.ShowWindow(hwnd, sw_restore)
+    user.SetForegroundWindow(hwnd)
+    return True

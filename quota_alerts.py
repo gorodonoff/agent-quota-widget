@@ -3,9 +3,10 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+
+from platform_support import config_dir
 
 
 @dataclass
@@ -28,7 +29,7 @@ class AlertRule:
 
 
 def settings_path() -> Path:
-    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "AgentQuotas" / "alerts.json"
+    return config_dir() / "alerts.json"
 
 
 def load_rules(path: Path) -> dict[str, dict[str, AlertRule]]:
