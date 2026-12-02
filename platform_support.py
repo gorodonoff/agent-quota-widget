@@ -13,6 +13,21 @@ from tempfile import NamedTemporaryFile
 
 
 _POSIX_LOCK_HANDLE = None
+APP_USER_MODEL_ID = "gorodonoff.AgentQuotas"
+
+
+def app_asset_path(filename: str) -> Path:
+    return Path(__file__).resolve().parent / "assets" / filename
+
+
+def set_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> None:
+    """Assign a dedicated Windows AppUserModelID so the taskbar uses our icon."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
 
 
 def config_dir() -> Path:
@@ -219,3 +234,181 @@ def center_window_over_parent_win32(dialog, parent) -> bool:
         return bool(user32.SetWindowPos(dialog_hwnd, 0, x, y, 0, 0, flags))
     except Exception:
         return False
+
+
+def apply_window_icon_win32(root, ico_path: Path) -> bool:
+    """Apply small titlebar and big taskbar/Alt+Tab HICONs directly via Win32 WM_SETICON."""
+    if sys.platform != "win32" or not ico_path.is_file():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetAncestor(root.winfo_id(), 2)  # GA_ROOT
+        if not hwnd:
+            return False
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        image_icon = 1
+        lr_loadfromfile = 0x00000010
+        wm_seticon = 0x0080
+        path_str = str(ico_path)
+        h_small = user32.LoadImageW(None, path_str, image_icon, 16, 16, lr_loadfromfile)
+        h_big = user32.LoadImageW(None, path_str, image_icon, 48, 48, lr_loadfromfile)
+        if not h_big:
+            h_big = user32.LoadImageW(None, path_str, image_icon, 32, 32, lr_loadfromfile)
+        if h_small:
+            user32.SendMessageW(hwnd, wm_seticon, 0, h_small)
+        if h_big:
+            user32.SendMessageW(hwnd, wm_seticon, 1, h_big)
+        root._win_hicons = (h_small, h_big)
+        return bool(h_small or h_big)
+    except Exception:
+        return False
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _resolve_windows_pythonw() -> str:
+    candidate = Path(sys.executable).with_name("pythonw.exe")
+    if candidate.is_file():
+        return str(candidate)
+    found = shutil.which("pythonw.exe")
+    return found or sys.executable
+
+
+def _resolve_posix_python() -> str:
+    if sys.executable and Path(sys.executable).exists():
+        return sys.executable
+    return shutil.which("python3") or shutil.which("python") or "python3"
+
+
+def install_desktop_shortcut(
+    *,
+    desktop: bool = False,
+    script_path: Path | None = None,
+    base_dir: Path | None = None,
+    platform: str | None = None,
+) -> list[Path]:
+    """Create a native OS application launcher shortcut with the custom app icon."""
+    plat = platform or sys.platform
+    script = (script_path or (Path(__file__).resolve().parent / "quota_widget.py")).resolve()
+    repo_dir = script.parent
+    ico_path = repo_dir / "assets" / "agent-quotas.ico"
+    png_path = repo_dir / "assets" / "agent-quotas.png"
+    created: list[Path] = []
+
+    if plat == "win32":
+        pythonw = _resolve_windows_pythonw()
+        start_dir = base_dir or (
+            Path(os.environ.get("APPDATA") or Path.home())
+            / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        )
+        targets = [start_dir / "Agent Quotas.lnk"]
+        if desktop:
+            targets.append((Path.home() / "Desktop") / "Agent Quotas.lnk")
+        for link_path in targets:
+            link_path.parent.mkdir(parents=True, exist_ok=True)
+            lines = [
+                "$ws = New-Object -ComObject WScript.Shell",
+                f"$sc = $ws.CreateShortcut({_ps_quote(str(link_path))})",
+                f"$sc.TargetPath = {_ps_quote(pythonw)}",
+                f"$sc.Arguments = {_ps_quote(f'\"{script}\"')}",
+                f"$sc.WorkingDirectory = {_ps_quote(str(repo_dir))}",
+                "$sc.Description = 'Agent Quotas subscription dashboard'",
+            ]
+            if ico_path.is_file():
+                lines.append(f"$sc.IconLocation = {_ps_quote(f'{ico_path},0')}")
+            lines.append("$sc.Save()")
+            subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "; ".join(lines)],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            created.append(link_path)
+        return created
+
+    if plat == "darwin":
+        apps_dir = base_dir or (Path.home() / "Applications")
+        bundle = apps_dir / "Agent Quotas.app"
+        macos_dir = bundle / "Contents" / "MacOS"
+        res_dir = bundle / "Contents" / "Resources"
+        macos_dir.mkdir(parents=True, exist_ok=True)
+        res_dir.mkdir(parents=True, exist_ok=True)
+
+        python_bin = _resolve_posix_python()
+        launcher = macos_dir / "AgentQuotas"
+        launcher.write_text(
+            f"#!/usr/bin/env bash\nexec {shlex.quote(python_bin)} {shlex.quote(str(script))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        try:
+            launcher.chmod(0o755)
+        except OSError:
+            pass
+
+        if png_path.is_file():
+            shutil.copy2(png_path, res_dir / "agent-quotas.png")
+
+        plist = (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
+            '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+            '<plist version="1.0">\n<dict>\n'
+            '  <key>CFBundleName</key><string>Agent Quotas</string>\n'
+            '  <key>CFBundleDisplayName</key><string>Agent Quotas</string>\n'
+            f'  <key>CFBundleIdentifier</key><string>{APP_USER_MODEL_ID}</string>\n'
+            '  <key>CFBundleVersion</key><string>1.0</string>\n'
+            '  <key>CFBundlePackageType</key><string>APPL</string>\n'
+            '  <key>CFBundleExecutable</key><string>AgentQuotas</string>\n'
+            '  <key>CFBundleIconFile</key><string>agent-quotas.png</string>\n'
+            '</dict>\n</plist>\n'
+        )
+        (bundle / "Contents" / "Info.plist").write_text(plist, encoding="utf-8")
+        created.append(bundle)
+        return created
+
+    apps_dir = base_dir or (
+        Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+        / "applications"
+    )
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    desktop_file = apps_dir / "agent-quotas.desktop"
+    python_bin = _resolve_posix_python()
+    icon_value = str(png_path) if png_path.is_file() else "utilities-system-monitor"
+    desktop_file.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Agent Quotas\n"
+        "Comment=Cross-platform AI subscription quota dashboard\n"
+        f"Exec={shlex.quote(python_bin)} {shlex.quote(str(script))}\n"
+        f"Path={repo_dir}\n"
+        f"Icon={icon_value}\n"
+        "Terminal=false\n"
+        "StartupWMClass=AgentQuotas\n"
+        "Categories=Utility;Development;\n",
+        encoding="utf-8",
+    )
+    try:
+        desktop_file.chmod(0o755)
+    except OSError:
+        pass
+    created.append(desktop_file)
+    return created

@@ -516,6 +516,165 @@ class SystemTrayTests(unittest.TestCase):
         self.assertLessEqual(len(tooltip), 127)
         self.assertEqual(format_tray_tooltip([]), "Agent Quotas")
 
+    def test_app_icon_assets_exist_and_valid(self):
+        import struct
+        from platform_support import app_asset_path
+
+        ico_path = app_asset_path("agent-quotas.ico")
+        png_path = app_asset_path("agent-quotas.png")
+        self.assertTrue(ico_path.is_file())
+        self.assertTrue(png_path.is_file())
+
+        ico_data = ico_path.read_bytes()
+        reserved, kind, count = struct.unpack("<HHH", ico_data[:6])
+        self.assertEqual((reserved, kind), (0, 1))
+        self.assertGreaterEqual(count, 4)
+
+        png_data = png_path.read_bytes()
+        self.assertTrue(png_data.startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_dashboard_fit_to_content_is_snug_without_bottom_gap(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(root, lambda: None, lambda: None, quota_groups, 15)
+            now = datetime(2026, 12, 2, 17, 46, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (
+                    Window("5-hour", 0, "used", None, now + timedelta(hours=5)),
+                    Window("7-day", 16, "used", None, now + timedelta(days=7)),
+                )),
+                Reading("Claude Code", now, (
+                    Window("Current session", 0, "used", None),
+                    Window("Current week (all models)", 17, "used", None, now + timedelta(days=6)),
+                )),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 95, "remaining", None, now + timedelta(hours=4)),
+                    Window("Gemini Models / Weekly", 82, "remaining", None, now + timedelta(days=6)),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / Weekly", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            dashboard.fit_to_content()
+            root.deiconify()
+            root.update()
+            geom = root.geometry().split("+")[0]
+            _w, h = (int(part) for part in geom.split("x"))
+            expected = dashboard.header.winfo_reqheight() + dashboard.grid.winfo_reqheight() + dashboard.footer_wrap.winfo_reqheight()
+            self.assertLessEqual(abs(h - expected), 45)
+            self.assertLess(h, 620)
+        finally:
+            root.destroy()
+
+    def test_set_windows_app_id_calls_shell32(self):
+        from unittest.mock import MagicMock
+        import platform_support
+
+        fake_windll = MagicMock()
+        with patch.object(platform_support.sys, "platform", "win32"), \
+             patch.object(platform_support.ctypes, "windll", fake_windll, create=True):
+            platform_support.set_windows_app_id("gorodonoff.AgentQuotas")
+        fake_windll.shell32.SetCurrentProcessExplicitAppUserModelID.assert_called_once_with("gorodonoff.AgentQuotas")
+
+    def test_install_desktop_shortcut_linux_and_macos_and_windows(self):
+        from platform_support import install_desktop_shortcut
+
+        with TemporaryDirectory() as directory:
+            base = Path(directory)
+            linux_paths = install_desktop_shortcut(base_dir=base / "linux", platform="linux")
+            self.assertEqual(len(linux_paths), 1)
+            desktop_text = linux_paths[0].read_text(encoding="utf-8")
+            self.assertIn("Name=Agent Quotas", desktop_text)
+            self.assertIn("Terminal=false", desktop_text)
+            self.assertIn("StartupWMClass=AgentQuotas", desktop_text)
+
+            mac_paths = install_desktop_shortcut(base_dir=base / "mac", platform="darwin")
+            self.assertEqual(len(mac_paths), 1)
+            self.assertTrue((mac_paths[0] / "Contents" / "Info.plist").is_file())
+            self.assertTrue((mac_paths[0] / "Contents" / "MacOS" / "AgentQuotas").is_file())
+
+            with patch("platform_support.subprocess.run") as mock_run:
+                win_paths = install_desktop_shortcut(base_dir=base / "win", platform="win32")
+            self.assertEqual(len(win_paths), 1)
+            self.assertEqual(win_paths[0].name, "Agent Quotas.lnk")
+            mock_run.assert_called_once()
+            ps_cmd = mock_run.call_args[0][0][-1]
+            self.assertIn("WScript.Shell", ps_cmd)
+            self.assertIn("agent-quotas.ico", ps_cmd)
+
+    def test_dashboard_cards_remain_visible_after_second_update(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(root, lambda: None, lambda: None, quota_groups, 15)
+            now = datetime(2026, 12, 2, 18, 10, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (
+                    Window("5-hour", 2, "used", None, now + timedelta(hours=5)),
+                    Window("7-day", 16, "used", None, now + timedelta(days=7)),
+                )),
+                Reading("Claude Code", now, (
+                    Window("Current session", 0, "used", None),
+                    Window("Current week (all models)", 17, "used", None, now + timedelta(days=6)),
+                )),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 84, "remaining", None, now + timedelta(hours=4)),
+                    Window("Gemini Models / Weekly", 78, "remaining", None, now + timedelta(days=6)),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / Weekly", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            dashboard.fit_to_content()
+            root.deiconify()
+            root.update()
+
+            # Simulate background refresh completing after window is visible
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            root.update()
+
+            self.assertEqual(len(dashboard.cards), 4)
+            for card in dashboard.cards:
+                self.assertGreaterEqual(card.winfo_height(), 100)
+            _w, h = (int(part) for part in root.geometry().split("+")[0].split("x"))
+            expected = dashboard.header.winfo_reqheight() + dashboard.grid.winfo_reqheight() + dashboard.footer_wrap.winfo_reqheight()
+            self.assertLessEqual(abs(h - expected), 50)
+            self.assertLess(h, 650)
+        finally:
+            root.destroy()
+
+    def test_apply_window_icon_win32_sends_wm_seticon(self):
+        from unittest.mock import MagicMock
+        import platform_support
+
+        fake_windll = MagicMock()
+        fake_windll.user32.GetAncestor.return_value = 12345
+        fake_windll.user32.LoadImageW.side_effect = [111, 222]
+        fake_root = MagicMock()
+        fake_root.winfo_id.return_value = 999
+        ico_path = platform_support.app_asset_path("agent-quotas.ico")
+
+        with patch.object(platform_support.sys, "platform", "win32"), \
+             patch.object(platform_support.ctypes, "windll", fake_windll, create=True):
+            applied = platform_support.apply_window_icon_win32(fake_root, ico_path)
+
+        self.assertTrue(applied)
+        self.assertEqual(fake_windll.user32.SendMessageW.call_count, 2)
+        self.assertEqual(fake_root._win_hicons, (111, 222))
+
 
 if __name__ == "__main__":
     unittest.main()

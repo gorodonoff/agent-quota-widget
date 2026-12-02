@@ -12,8 +12,9 @@ Each card shows usage, the reset time, and source freshness. Meters turn amber a
 
 1. Install Python 3.10+ with Tk and sign into the CLI for each service you want to monitor.
 2. Clone or download this repository:
-   - **Windows:** double-click **Open Agent Quotas.cmd**
+   - **Windows:** double-click **Agent Quotas.pyw** (console-free) or **Open Agent Quotas.cmd**
    - **macOS / Linux:** run `./open-agent-quotas.sh`
+   - **Native Start Menu / App / Desktop shortcut with icon (Windows / macOS / Linux):** run `python quota_widget.py --install-shortcut` (add `--desktop` on Windows to also place a shortcut on the Desktop)
    - Or run `python quota_widget.py` (`python3 quota_widget.py`) from the project directory.
 3. Use **Refresh** to check immediately or leave the window open for automatic checks every 15 minutes. **Accounts** (or the inline **Sign in** button when a provider is unavailable) opens each provider's official CLI sign-in flow so you can connect or switch your own accounts. **Always on top** keeps the dashboard above other windows.
 

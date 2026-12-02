@@ -299,7 +299,11 @@ def label(parent, text="", *, size=9, bold=False, color=None, background=None, t
 
 
 def wrap_to_width(widget):
-    widget.bind("<Configure>", lambda event: widget.configure(wraplength=max(60, event.width)))
+    def _update(event):
+        if event.width >= 120:
+            widget.configure(wraplength=max(120, event.width - 2))
+
+    widget.bind("<Configure>", _update)
 
 
 def reset_description(window, today):
@@ -474,7 +478,7 @@ class RoundedCard(tk.Canvas):
     """Elevated Bento card with true rounded corners, hairline border, and top accent."""
 
     def __init__(self, parent, theme, accent):
-        super().__init__(parent, background=theme["bg"], highlightthickness=0, borderwidth=0)
+        super().__init__(parent, width=1, height=1, background=theme["bg"], highlightthickness=0, borderwidth=0)
         self.theme = theme
         self.accent = accent
         self._last_w = 0
@@ -484,12 +488,24 @@ class RoundedCard(tk.Canvas):
         self.body.bind("<Configure>", self._on_body_configure)
         self.bind("<Configure>", self._on_canvas_configure)
 
-    def _on_body_configure(self, _event):
+    def sync_height(self, card_width: int | None = None) -> int:
+        if not self.winfo_exists() or not self.body.winfo_exists():
+            return self._last_h
+        if card_width is not None and card_width > 12:
+            self._last_w = card_width
+            self.itemconfigure(self._window_id, width=card_width - 5)
+        self.body.update_idletasks()
+        if not self.winfo_exists() or not self.body.winfo_exists():
+            return self._last_h
         req_h = max(60, self.body.winfo_reqheight() + 10)
         if req_h != self._last_h:
             self._last_h = req_h
             self.configure(height=req_h)
         self._redraw()
+        return req_h
+
+    def _on_body_configure(self, _event):
+        self.sync_height()
 
     def _on_canvas_configure(self, event):
         w = event.width
@@ -555,8 +571,9 @@ class QuotaDashboard:
         self.readings = {}
         self.cached = {}
         self.cards = []
-        self.wide = None
+        self.wide = True
         self._fitted = False
+        self._rendering = False
 
         provider_font = font.Font(root=root, font=ui_font(11, "bold"))
         badge_font = font.Font(root=root, font=ui_font(8, "bold"))
@@ -687,10 +704,11 @@ class QuotaDashboard:
 
     def resize(self, event):
         self.canvas.itemconfigure(self.container, width=event.width - 2)
-        wide = event.width >= self.column_breakpoint
-        if self.wide != wide:
-            self.wide = wide
-            self.render()
+        if not self._rendering:
+            wide = event.width >= self.column_breakpoint
+            if self.wide != wide:
+                self.wide = wide
+                self.render()
         self.update_scroll_region()
 
     def _owns_scroll_target(self, widget):
@@ -714,6 +732,10 @@ class QuotaDashboard:
         self.status.set("Refreshing subscriptions…" if self.readings else "Checking subscriptions…")
         self.refresh_button.configure(state="disabled", text="Checking…")
 
+    def _fit_if_needed(self):
+        if not self._fitted:
+            self.fit_to_content()
+
     def update(self, readings, cached, problems):
         self.readings = {reading.source: reading for reading in readings}
         self.cached = cached
@@ -728,7 +750,7 @@ class QuotaDashboard:
         self.refresh_button.configure(state="normal", text="Refresh")
         self.render()
         if not self._fitted and self.readings:
-            self.root.after_idle(self.fit_to_content)
+            self.root.after_idle(self._fit_if_needed)
 
     def fit_to_content(self):
         """Auto-size the window once so all 4 Bento panels fit without vertical scrolling."""
@@ -742,14 +764,30 @@ class QuotaDashboard:
             target_w = max(760, self.column_breakpoint + 64, self.header.winfo_reqwidth() + 40)
             max_w = max(480, int(self.root.winfo_screenwidth() * 0.92))
             final_w = min(target_w, max_w)
-            self.canvas.itemconfigure(self.container, width=max(200, final_w - 34))
+            inner_w = max(200, final_w - 34)
+            self.canvas.itemconfigure(self.container, width=inner_w)
+            card_w = max(200, (inner_w - 10) // 2)
+            row_heights: dict[int, int] = {}
+            for card in self.cards:
+                grid_info = card.grid_info()
+                row_idx = int(grid_info.get("row", 0))
+                col_span = int(grid_info.get("columnspan", 1))
+                tile_w = max(200, inner_w - 2) if col_span > 1 else card_w
+                card_h = card.sync_height(tile_w) if hasattr(card, "sync_height") else card.winfo_reqheight()
+                if card_h > row_heights.get(row_idx, 0):
+                    row_heights[row_idx] = card_h
             self.root.update_idletasks()
+            rows_h = sum(
+                h + (12 if row_idx > 0 else 2)
+                for row_idx, h in sorted(row_heights.items())
+            )
             grid_h = self.grid.winfo_reqheight()
-            header_h = self.header.winfo_reqheight() + 22
-            footer_h = self.footer_wrap.winfo_reqheight() + 8
-            target_h = header_h + grid_h + footer_h + 10
+            content_h = rows_h if rows_h > 0 else grid_h
+            header_h = self.header.winfo_reqheight() + 21
+            footer_h = self.footer_wrap.winfo_reqheight() + 6
+            target_h = header_h + content_h + footer_h + 10
             max_h = max(420, int(self.root.winfo_screenheight() * 0.88))
-            final_h = min(max(target_h, 460), max_h)
+            final_h = min(max(target_h, 300), max_h)
             self.root.geometry(f"{final_w}x{final_h}")
             self.update_scroll_region()
             if self.readings:
@@ -776,37 +814,55 @@ class QuotaDashboard:
         return tiles
 
     def render(self):
-        for card in self.cards:
-            card.destroy()
-        self.cards.clear()
-        self.grid.columnconfigure(0, weight=1, uniform="provider")
-        self.grid.columnconfigure(1, weight=int(bool(self.wide)), uniform="provider" if self.wide else "")
-        tiles = self._tile_specs()
-        row = 0
-        col = 0
-        for index, spec in enumerate(tiles):
-            tile = self.make_tile(*spec)
-            self.cards.append(tile)
-            span_two = spec[9]
-            if self.wide:
-                if span_two:
-                    if col != 0:
+        if self._rendering:
+            return
+        self._rendering = True
+        try:
+            for card in self.cards:
+                card.destroy()
+            self.cards.clear()
+            self.grid.columnconfigure(0, weight=1, uniform="provider")
+            self.grid.columnconfigure(1, weight=int(bool(self.wide)), uniform="provider" if self.wide else "")
+            tiles = self._tile_specs()
+            canvas_w = self.canvas.winfo_width()
+            if canvas_w < 100:
+                canvas_w = max(760, self.column_breakpoint + 64) - 34
+            placed: list[tuple[object, int]] = []
+            row = 0
+            col = 0
+            for index, spec in enumerate(tiles):
+                tile = self.make_tile(*spec)
+                self.cards.append(tile)
+                span_two = spec[9]
+                if self.wide:
+                    if span_two:
+                        if col != 0:
+                            row += 1
+                            col = 0
+                        tile.grid(row=row, column=0, columnspan=2, sticky="ew",
+                                  pady=(10 if row else 0, 2))
                         row += 1
-                        col = 0
-                    tile.grid(row=row, column=0, columnspan=2, sticky="ew",
-                              pady=(10 if row else 0, 2))
-                    row += 1
+                        tile_w = max(200, canvas_w - 2)
+                    else:
+                        padx = (0, 5) if col == 0 else (5, 0)
+                        pady = (10 if row else 0, 2)
+                        tile.grid(row=row, column=col, sticky="nsew", padx=padx, pady=pady)
+                        col += 1
+                        if col == 2:
+                            row += 1
+                            col = 0
+                        tile_w = max(200, (canvas_w - 10) // 2)
                 else:
-                    padx = (0, 5) if col == 0 else (5, 0)
-                    pady = (10 if row else 0, 2)
-                    tile.grid(row=row, column=col, sticky="nsew", padx=padx, pady=pady)
-                    col += 1
-                    if col == 2:
-                        row += 1
-                        col = 0
-            else:
-                tile.grid(row=index, column=0, sticky="ew",
-                          pady=(8 if index else 0, 2 if index == len(tiles) - 1 else 0))
+                    tile.grid(row=index, column=0, sticky="ew",
+                              pady=(8 if index else 0, 2 if index == len(tiles) - 1 else 0))
+                    tile_w = max(200, canvas_w - 2)
+                placed.append((tile, tile_w))
+            for tile, tile_w in placed:
+                if hasattr(tile, "sync_height"):
+                    tile.sync_height(tile_w)
+            self.update_scroll_region()
+        finally:
+            self._rendering = False
 
     def _trigger_sign_in(self, source):
         if self.open_accounts is not None:

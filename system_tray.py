@@ -93,6 +93,9 @@ def build_tray_ico_bytes() -> bytes:
 
 
 def ensure_tray_ico() -> Path:
+    bundled = Path(__file__).resolve().parent / "assets" / "agent-quotas.ico"
+    if bundled.is_file():
+        return bundled
     path = config_dir() / "tray_icon.ico"
     data = build_tray_ico_bytes()
     try:

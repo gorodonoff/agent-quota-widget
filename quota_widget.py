@@ -26,9 +26,10 @@ from notification_channels import (
     load_channels, save_channels, send_external_channel,
 )
 from platform_support import (
-    apply_window_chrome, claim_instance, enable_dpi_awareness, error_log_path,
-    focus_existing_instance, launch_in_terminal, load_theme, readings_cache_path,
-    save_theme, show_desktop_notification,
+    app_asset_path, apply_window_chrome, apply_window_icon_win32, claim_instance,
+    enable_dpi_awareness, error_log_path, focus_existing_instance,
+    install_desktop_shortcut, launch_in_terminal, load_theme, readings_cache_path,
+    save_theme, set_windows_app_id, show_desktop_notification,
 )
 from quota_alerts import AlertRule, load_rules, save_rules, settings_path
 from system_tray import format_tray_tooltip, start_tray
@@ -892,17 +893,33 @@ def show_widget() -> None:
 
     from quota_dashboard import QuotaDashboard, create_app_icon
 
+    set_windows_app_id()
     enable_dpi_awareness()
-    root = tk.Tk()
+    root = tk.Tk(className="AgentQuotas")
+    root.withdraw()
     root.title("Agent Quotas")
-    root.geometry("760x480")
-    root.minsize(440, 390)
-    try:
-        app_icon = create_app_icon(root)
-        root.iconphoto(True, app_icon)
-        root._app_icon = app_icon
-    except tk.TclError:
-        pass
+    root.minsize(440, 320)
+    ico_path = app_asset_path("agent-quotas.ico")
+    win_ico_applied = False
+    if sys.platform == "win32" and ico_path.is_file():
+        try:
+            root.iconbitmap(default=str(ico_path))
+            win_ico_applied = True
+        except tk.TclError:
+            pass
+    if not win_ico_applied:
+        try:
+            png_path = app_asset_path("agent-quotas.png")
+            app_icon = tk.PhotoImage(master=root, file=str(png_path)) if png_path.is_file() else create_app_icon(root)
+            root.iconphoto(True, app_icon)
+            root._app_icon = app_icon
+        except tk.TclError:
+            try:
+                app_icon = create_app_icon(root)
+                root.iconphoto(True, app_icon)
+                root._app_icon = app_icon
+            except tk.TclError:
+                pass
     initial_theme = load_theme()
     apply_window_chrome(root, initial_theme == "dark")
     notification_ids = count(1)
@@ -1082,6 +1099,11 @@ def show_widget() -> None:
         cached_list = list(last_success.values())
         dashboard.update(cached_list, last_success, [])
         tray.update_tooltip(format_tray_tooltip(cached_list))
+    dashboard.fit_to_content()
+    root.deiconify()
+    apply_window_chrome(root, dashboard.theme_name == "dark")
+    apply_window_icon_win32(root, ico_path)
+    root.lift()
     refresh()
     try:
         root.mainloop()
@@ -1154,7 +1176,22 @@ def load_cached_readings(path: Path) -> dict[str, Reading]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", action="store_true", help="Print a one-time quota snapshot.")
+    parser.add_argument(
+        "--install-shortcut",
+        action="store_true",
+        help="Install a native desktop/menu shortcut with the custom app icon.",
+    )
+    parser.add_argument(
+        "--desktop",
+        action="store_true",
+        help="On Windows with --install-shortcut, also place a shortcut on the Desktop.",
+    )
     args = parser.parse_args()
+    if args.install_shortcut:
+        created = install_desktop_shortcut(desktop=args.desktop)
+        for shortcut_path in created:
+            print(f"Created shortcut: {shortcut_path}")
+        return 0
     if args.snapshot:
         if hasattr(sys.stdout, "reconfigure"):
             sys.stdout.reconfigure(errors="replace")
