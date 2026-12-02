@@ -282,6 +282,16 @@ def snapshot() -> list[Reading]:
         return [future.result() for future in futures]
 
 
+def quota_groups(reading: Reading) -> dict[str, list[tuple[str, Window]]]:
+    groups: dict[str, list[tuple[str, Window]]] = {}
+    for window in reading.windows:
+        group, separator, label = window.label.rpartition(" / ")
+        if reading.source != "Google Antigravity" or not separator:
+            group, label = "", window.label
+        groups.setdefault(group, []).append((label, window))
+    return groups
+
+
 def reading_lines(reading: Reading, cached: Reading | None = None) -> list[str]:
     lines = [reading.source]
     if reading.error:
@@ -292,18 +302,13 @@ def reading_lines(reading: Reading, cached: Reading | None = None) -> list[str]:
         lines.append(f"  Stale | last successful reading {format_time(reading.checked_at)}")
     else:
         lines.append(f"  Updated {format_time(reading.checked_at)}")
-    groups: dict[str, list[str]] = {}
-    for window in reading.windows:
-        group, separator, label = window.label.rpartition(" / ")
-        if reading.source != "Google Antigravity" or not separator:
-            group, label = "", window.label
-        reset = window.reset or "unknown"
-        groups.setdefault(group, []).append(f"{label}   {window.used_percent:g}% used   |   reset {reset}")
-    for group, details in groups.items():
+    for group, windows in quota_groups(reading).items():
         if group:
             lines.append(f"  {group}")
         indent = "    " if group else "  "
-        lines.extend(indent + detail for detail in details)
+        for label, window in windows:
+            reset = window.reset or "unknown"
+            lines.append(f"{indent}{label}   {window.used_percent:g}% used   |   reset {reset}")
     return lines
 
 
@@ -339,9 +344,11 @@ def edit_alerts(root, rules, readings, save, notify) -> None:
     dialog.title("Quota alerts")
     dialog.transient(root)
     dialog.resizable(False, False)
-    panel = ttk.Frame(dialog, padding=14)
+    panel = ttk.Frame(dialog, padding=20, style="Settings.TFrame")
     panel.grid(sticky="nsew")
-    ttk.Label(panel, text="Windows notifications for each quota window").grid(sticky="w")
+    ttk.Label(panel, text="Quota alerts", style="Heading.Settings.TLabel").grid(sticky="w")
+    ttk.Label(panel, text="Choose a quota window and set its notification threshold.",
+              style="Muted.Settings.TLabel").grid(sticky="w", pady=(2, 5))
 
     choices = {
         f"{source} / {key}": (source, key) for source, entries in rules.items() for key in entries
@@ -357,17 +364,20 @@ def edit_alerts(root, rules, readings, save, notify) -> None:
                             values=tuple(choices))
     dropdown.grid(sticky="ew", pady=(8, 4))
     enabled = tk.BooleanVar()
-    checkbox = ttk.Checkbutton(panel, text="Enable alert for this window", variable=enabled)
+    checkbox = ttk.Checkbutton(panel, text="Enable alert for this window", variable=enabled,
+                               style="Dashboard.TCheckbutton")
     checkbox.grid(sticky="w", pady=4)
-    threshold_row = ttk.Frame(panel)
+    threshold_row = ttk.Frame(panel, style="Settings.TFrame")
     threshold_row.grid(sticky="w", pady=4)
-    ttk.Label(threshold_row, text="Notify at").pack(side="left")
+    ttk.Label(threshold_row, text="Notify at", style="Settings.TLabel").pack(side="left")
     threshold = tk.StringVar()
     spinner = ttk.Spinbox(threshold_row, from_=1, to=100, width=5, textvariable=threshold)
     spinner.pack(side="left", padx=6)
-    ttk.Label(threshold_row, text="% used").pack(side="left")
+    ttk.Label(threshold_row, text="% used", style="Settings.TLabel").pack(side="left")
     feedback = tk.StringVar()
-    ttk.Label(panel, textvariable=feedback, wraplength=415).grid(sticky="w", pady=(5, 0))
+    ttk.Label(panel, textvariable=feedback, wraplength=415, style="Muted.Settings.TLabel").grid(
+        sticky="w", pady=(5, 0)
+    )
 
     def select(_event=None):
         source, key = choices[selected.get()]
@@ -400,12 +410,14 @@ def edit_alerts(root, rules, readings, save, notify) -> None:
         else:
             feedback.set("Test notification sent to Windows.")
 
-    buttons = ttk.Frame(panel)
-    buttons.grid(sticky="ew", pady=(10, 0))
-    save_button = ttk.Button(buttons, text="Save window", command=apply)
+    buttons = ttk.Frame(panel, style="Settings.TFrame")
+    buttons.grid(sticky="ew", pady=(12, 0))
+    save_button = ttk.Button(buttons, text="Save window", command=apply, style="Primary.Action.TButton")
     save_button.pack(side="left")
-    ttk.Button(buttons, text="Test notification", command=test).pack(side="left", padx=8)
-    ttk.Button(buttons, text="Close", command=dialog.destroy).pack(side="right")
+    ttk.Button(buttons, text="Test notification", command=test, style="Action.TButton").pack(
+        side="left", padx=8
+    )
+    ttk.Button(buttons, text="Close", command=dialog.destroy, style="Action.TButton").pack(side="right")
     dropdown.bind("<<ComboboxSelected>>", select)
     if choices:
         dropdown.current(0)
@@ -421,22 +433,14 @@ def edit_alerts(root, rules, readings, save, notify) -> None:
 
 def show_widget() -> None:
     import tkinter as tk
-    from tkinter import font, ttk
 
+    from quota_dashboard import QuotaDashboard
     from windows_notification import show_notification
 
     root = tk.Tk()
     root.title("Agent Quotas")
-    root.geometry("700x480")
-    root.minsize(550, 330)
-    content = ttk.Frame(root, padding=12)
-    content.pack(fill="both", expand=True)
-    toolbar = ttk.Frame(content)
-    toolbar.pack(fill="x", pady=(0, 7))
-    status = tk.StringVar(value="Reading quotas…")
-    ttk.Label(toolbar, textvariable=status).pack(side="left")
-    refresh_button = ttk.Button(toolbar, text="Refresh")
-    refresh_button.pack(side="right")
+    root.geometry("940x600")
+    root.minsize(545, 430)
     notification_ids = count(1)
     path = settings_path()
     try:
@@ -460,27 +464,6 @@ def show_widget() -> None:
             raise OSError("Windows is required for system notifications.")
         show_notification(root, next(notification_ids), source, message)
 
-    ttk.Button(toolbar, text="Alerts…", command=lambda: edit_alerts(
-        root, rules, last_success.values(), save, notify,
-    )).pack(side="right", padx=(7, 0))
-    pinned = tk.BooleanVar()
-    ttk.Checkbutton(
-        toolbar, text="Always on top", variable=pinned,
-        command=lambda: root.attributes("-topmost", pinned.get()),
-    ).pack(side="right", padx=10)
-
-    result_frame = ttk.Frame(content)
-    result_frame.pack(fill="both", expand=True)
-    result = tk.Text(result_frame, wrap="word", padx=10, pady=8, borderwidth=1, relief="solid")
-    scrollbar = ttk.Scrollbar(result_frame, orient="vertical", command=result.yview)
-    scrollbar.pack(side="right", fill="y")
-    result.pack(side="left", fill="both", expand=True)
-    result.configure(yscrollcommand=scrollbar.set, state="disabled")
-    heading_font = font.nametofont("TkDefaultFont").copy()
-    heading_font.configure(weight="bold")
-    result.configure(font="TkDefaultFont")
-    result.tag_configure("heading", font=heading_font)
-
     queued: Queue = Queue()
     last_success: dict[str, Reading] = {}
     next_refresh = None
@@ -492,15 +475,9 @@ def show_widget() -> None:
         except Empty:
             root.after(100, show_results)
             return
-        result.configure(state="normal")
-        result.delete("1.0", "end")
         for reading in readings:
             if not reading.error:
                 last_success[reading.source] = reading
-            heading, *details = reading_lines(reading, last_success.get(reading.source))
-            result.insert("end", heading + "\n", "heading")
-            result.insert("end", "\n".join(details) + "\n\n")
-        result.configure(state="disabled")
         delivered = evaluate_alerts(readings, rules, notify, datetime.now().astimezone())
         problems = []
         if settings_invalid:
@@ -509,8 +486,7 @@ def show_widget() -> None:
             problems.append("Could not save alert settings")
         if not delivered:
             problems.append("Windows rejected an alert")
-        status.set(" / ".join(problems) or f"Refreshes every {REFRESH_MINUTES} min")
-        refresh_button.configure(state="normal")
+        dashboard.update(readings, last_success, problems)
         next_refresh = root.after(REFRESH_MINUTES * 60 * 1000, refresh)
 
     def refresh() -> None:
@@ -518,12 +494,14 @@ def show_widget() -> None:
         if next_refresh is not None:
             root.after_cancel(next_refresh)
             next_refresh = None
-        status.set("Reading quotas…")
-        refresh_button.configure(state="disabled")
+        dashboard.checking()
         Thread(target=lambda: queued.put(snapshot()), daemon=True).start()
         root.after(100, show_results)
 
-    refresh_button.configure(command=refresh)
+    dashboard = QuotaDashboard(
+        root, refresh, lambda: edit_alerts(root, rules, last_success.values(), save, notify),
+        quota_groups, REFRESH_MINUTES,
+    )
     refresh()
     root.mainloop()
 

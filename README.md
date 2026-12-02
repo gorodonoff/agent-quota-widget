@@ -4,6 +4,10 @@
 
 A small desktop dashboard for **Codex**, **Claude Code**, and **Google Antigravity**. Each quota window displays its share **used** and its reset time when available. Antigravity shows the Gemini and third-party (Claude / GPT) groups separately, with the five-hour and weekly windows reported by the CLI. This dashboard tracks subscription quotas. Antigravity AI credit overages and charges are outside its scope.
 
+![Agent Quotas dashboard with sample data](docs/dashboard.png)
+
+Each card shows usage, the reset time, and source freshness. Meters turn amber at 80% and red at 95%. These highlights are independent of your notification thresholds.
+
 ## Run
 
 1. Install Python 3.10+ with Tk and sign into the Windows CLI for each service you want to monitor.
