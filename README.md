@@ -6,7 +6,7 @@ A compact cross-platform desktop dashboard (Windows 11, macOS, Linux) for **Code
 
 ![Agent Quotas dashboard with sample data](docs/dashboard.png)
 
-Each card shows usage, the reset time, and source freshness. Meters turn amber at 80% and red at 95%. These highlights are independent of your notification thresholds. Switch between **Light** and **Dark** themes directly from the header (synced with the Windows 11 title bar).
+Each card shows compact inline-percentage usage bars, reset time, and source freshness. Meters turn amber at 80% and red at 95%. These highlights are independent of your notification thresholds. Switch between **Light** and **Dark** themes directly from the header (synced with the Windows 11 title bar), drag any card to reorder the grid (fixed-width tiles that reflow dynamically across up to 8 columns or 8 rows as you resize the window), or use **Cards** (or right-click any card) to hide/show individual models.
 
 ## Run
 
@@ -16,7 +16,7 @@ Each card shows usage, the reset time, and source freshness. Meters turn amber a
    - **macOS / Linux:** run `./open-agent-quotas.sh`
    - **Native Start Menu / App / Desktop shortcut with icon (Windows / macOS / Linux):** run `python quota_widget.py --install-shortcut` (add `--desktop` on Windows to also place a shortcut on the Desktop)
    - Or run `python quota_widget.py` (`python3 quota_widget.py`) from the project directory.
-3. Use **Refresh** to check immediately or leave the window open for automatic checks every 15 minutes. **Accounts** (or the inline **Sign in** button when a provider is unavailable) opens each provider's official CLI sign-in flow so you can connect or switch your own accounts. **Always on top** keeps the dashboard above other windows.
+3. Use **Refresh** to check immediately or leave the window open for automatic checks (every 3 minutes by default; change the **Every ... min** interval directly in the footer from 1 to 1440 minutes). **Accounts** (or the inline **Sign in** button when a provider is unavailable) opens each provider's official CLI sign-in flow so you can connect or switch your own accounts. **Always on top** keeps the dashboard above other windows, and your window position, size, theme, card order, hidden cards, and refresh interval are remembered across restarts.
 
 When a system tray backend is detected (built-in on Windows; optional `pip install pystray pillow` on macOS/Linux), closing the window hides it to the tray/menu bar so background quota checks and alerts keep running. Left-click the tray icon to show/hide, hover to see peak usage, or right-click for **Refresh now** / **Quit** (`Ctrl+Q`).
 

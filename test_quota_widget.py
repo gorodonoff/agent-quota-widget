@@ -675,6 +675,406 @@ class SystemTrayTests(unittest.TestCase):
         self.assertEqual(fake_windll.user32.SendMessageW.call_count, 2)
         self.assertEqual(fake_root._win_hicons, (111, 222))
 
+    def test_preferences_preserve_theme_and_refresh_minutes(self):
+        from platform_support import (
+            DEFAULT_REFRESH_MINUTES, load_refresh_minutes, load_theme,
+            save_refresh_minutes, save_theme,
+        )
+
+        with TemporaryDirectory() as directory:
+            pref_file = Path(directory) / "preferences.json"
+            self.assertEqual(DEFAULT_REFRESH_MINUTES, 3)
+            self.assertEqual(load_refresh_minutes(pref_file), 3)
+            self.assertEqual(load_theme(pref_file), "light")
+
+            save_theme("dark", pref_file)
+            self.assertTrue(save_refresh_minutes(10, pref_file))
+            self.assertEqual(load_theme(pref_file), "dark")
+            self.assertEqual(load_refresh_minutes(pref_file), 10)
+
+            save_theme("light", pref_file)
+            self.assertEqual(load_theme(pref_file), "light")
+            self.assertEqual(load_refresh_minutes(pref_file), 10)
+
+            self.assertFalse(save_refresh_minutes(0, pref_file))
+            self.assertFalse(save_refresh_minutes(1441, pref_file))
+            self.assertFalse(save_refresh_minutes(True, pref_file))
+            self.assertEqual(load_refresh_minutes(pref_file), 10)
+
+            pref_file.write_text('{"refresh_minutes": -5, "theme": "dark"}', encoding="utf-8")
+            self.assertEqual(load_refresh_minutes(pref_file), 3)
+            pref_file.write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(load_refresh_minutes(pref_file), 3)
+
+    def test_dashboard_refresh_interval_control_updates_and_validates(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            changed = []
+            dashboard = QuotaDashboard(
+                root, lambda: None, lambda: None, quota_groups, 3,
+                on_refresh_interval_change=changed.append,
+            )
+            now = datetime(2026, 12, 2, 21, 40, tzinfo=timezone.utc)
+            readings = [Reading("Codex", now, (Window("5-hour", 10, "used", None),))]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            self.assertEqual(dashboard.refresh_var.get(), "3")
+            self.assertIn("every 3 min", dashboard.status.get())
+
+            dashboard.refresh_var.set("7")
+            dashboard._commit_refresh_interval()
+            self.assertEqual(changed, [7])
+            self.assertEqual(dashboard.refresh_minutes, 7)
+            self.assertIn("every 7 min", dashboard.status.get())
+
+            for bad in ("0", "abc", "1441"):
+                dashboard.refresh_var.set(bad)
+                dashboard._commit_refresh_interval()
+                self.assertEqual(dashboard.refresh_var.get(), "7")
+                self.assertEqual(changed, [7])
+        finally:
+            root.destroy()
+
+    def test_codex_retries_once_on_transient_timeout(self):
+        import quota_widget
+
+        expected = (Window("5-hour", 10, "used", None, key="primary"),)
+        with patch("quota_widget.codex_executable", return_value="codex.exe"), \
+             patch("quota_widget._read_codex_once", side_effect=[
+                 SourceError("Codex app-server timed out."),
+                 expected,
+             ]) as mock_once:
+            windows = quota_widget.read_codex()
+        self.assertEqual(windows, expected)
+        self.assertEqual(mock_once.call_count, 2)
+        self.assertGreaterEqual(quota_widget.CODEX_TIMEOUT, 30)
+
+    def test_tile_layout_preferences_roundtrip_and_normalization(self):
+        from platform_support import (
+            DEFAULT_TILE_ORDER, load_refresh_minutes, load_theme, load_tile_layout,
+            save_refresh_minutes, save_theme, save_tile_layout,
+        )
+
+        with TemporaryDirectory() as directory:
+            pref_file = Path(directory) / "preferences.json"
+            self.assertEqual(load_tile_layout(pref_file), (list(DEFAULT_TILE_ORDER), []))
+
+            save_theme("dark", pref_file)
+            save_refresh_minutes(5, pref_file)
+            self.assertTrue(save_tile_layout(["agy_gemini", "codex", "codex", "bad_id"], ["claude", "bad"], pref_file))
+
+            self.assertEqual(load_theme(pref_file), "dark")
+            self.assertEqual(load_refresh_minutes(pref_file), 5)
+            order, hidden = load_tile_layout(pref_file)
+            self.assertEqual(order, ["agy_gemini", "codex", "claude", "agy_third_party"])
+            self.assertEqual(hidden, ["claude"])
+
+    def test_dashboard_reorder_and_hide_show_tiles(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            saved_layouts = []
+            dashboard = QuotaDashboard(
+                root, lambda: None, lambda: None, quota_groups, 3,
+                on_layout_change=lambda order, hidden: saved_layouts.append((order, hidden)),
+            )
+            now = datetime(2026, 12, 3, 11, 10, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (Window("5-hour", 0, "used", None),)),
+                Reading("Claude Code", now, (Window("Current session", 0, "used", None),)),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 90, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            self.assertEqual([c.tile_id for c in dashboard.cards], ["codex", "claude", "agy_gemini", "agy_third_party"])
+
+            self.assertTrue(dashboard.reorder_tile("agy_gemini", "codex"))
+            self.assertEqual([c.tile_id for c in dashboard.cards], ["agy_gemini", "codex", "claude", "agy_third_party"])
+            self.assertEqual(saved_layouts[-1][0], ["agy_gemini", "codex", "claude", "agy_third_party"])
+
+            dashboard.toggle_tile_visibility("claude")
+            self.assertEqual([c.tile_id for c in dashboard.cards], ["agy_gemini", "codex", "agy_third_party"])
+            self.assertEqual(saved_layouts[-1][1], ["claude"])
+
+            for tid in ("agy_gemini", "codex", "agy_third_party"):
+                dashboard.toggle_tile_visibility(tid)
+            self.assertEqual(len(dashboard.cards), 1)
+            self.assertIsNone(dashboard.cards[0].tile_id)
+
+            dashboard.show_all_tiles()
+            self.assertEqual([c.tile_id for c in dashboard.cards], ["agy_gemini", "codex", "claude", "agy_third_party"])
+            root.update()
+        finally:
+            root.destroy()
+
+    def test_window_state_preferences_and_multimonitor_validation(self):
+        from platform_support import (
+            load_refresh_minutes, load_theme, load_tile_layout, load_window_state,
+            save_refresh_minutes, save_theme, save_tile_layout, save_window_state,
+            validate_window_state,
+        )
+
+        with TemporaryDirectory() as directory:
+            pref_file = Path(directory) / "preferences.json"
+            save_theme("dark", pref_file)
+            save_refresh_minutes(5, pref_file)
+            save_tile_layout(["claude", "codex"], ["agy_third_party"], pref_file)
+
+            self.assertTrue(save_window_state({"width": 920, "height": 610, "x": -1800, "y": 140, "topmost": True}, pref_file))
+            self.assertEqual(load_theme(pref_file), "dark")
+            self.assertEqual(load_refresh_minutes(pref_file), 5)
+            self.assertEqual(load_tile_layout(pref_file), (["claude", "codex", "agy_gemini", "agy_third_party"], ["agy_third_party"]))
+
+            loaded = load_window_state(pref_file)
+            self.assertEqual(loaded, {"width": 920, "height": 610, "x": -1800, "y": 140, "topmost": True})
+
+            multi_bounds = (-2560, 0, 2560, 1600)
+            self.assertEqual(validate_window_state(loaded, multi_bounds), loaded)
+
+            offscreen = validate_window_state({"width": 920, "height": 610, "x": -5000, "y": 140, "topmost": True}, multi_bounds)
+            self.assertEqual(offscreen, {"topmost": True})
+
+            minimized_bogus = validate_window_state({"width": 920, "height": 610, "x": -32000, "y": -32000, "topmost": False}, multi_bounds)
+            self.assertEqual(minimized_bogus, {"topmost": False})
+
+    def test_dashboard_topmost_initial_state_and_callback(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            events = []
+            dashboard = QuotaDashboard(
+                root, lambda: None, lambda: None, quota_groups, 3,
+                initial_topmost=True,
+                on_topmost_change=events.append,
+            )
+            self.assertTrue(dashboard.pinned.get())
+            self.assertTrue(bool(root.attributes("-topmost")))
+
+            dashboard.pinned.set(False)
+            dashboard._toggle_topmost()
+            self.assertEqual(events, [False])
+            self.assertFalse(bool(root.attributes("-topmost")))
+        finally:
+            root.destroy()
+
+    def test_dashboard_drag_and_drop_swaps_cards_end_to_end(self):
+        import tkinter as tk
+        from types import SimpleNamespace
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(root, lambda: None, lambda: None, quota_groups, 3)
+            now = datetime(2026, 12, 3, 11, 35, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (Window("5-hour", 0, "used", None),)),
+                Reading("Claude Code", now, (Window("Current session", 0, "used", None),)),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 90, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            dashboard.fit_to_content()
+            root.deiconify()
+            root.update()
+
+            src = dashboard.cards[0]
+            dst = dashboard.cards[1]
+            sx = src.winfo_rootx() + src.winfo_width() // 2
+            sy = src.winfo_rooty() + src.winfo_height() // 2
+            dx = dst.winfo_rootx() + dst.winfo_width() // 2
+            dy = dst.winfo_rooty() + dst.winfo_height() // 2
+
+            dashboard._start_drag(SimpleNamespace(x_root=sx, y_root=sy), src.tile_id)
+            dashboard._drag_motion(SimpleNamespace(x_root=dx, y_root=dy))
+            dashboard._end_drag(SimpleNamespace(x_root=dx, y_root=dy))
+            root.update()
+
+            self.assertEqual([c.tile_id for c in dashboard.cards[:2]], ["claude", "codex"])
+        finally:
+            root.destroy()
+
+    def test_dashboard_auto_resizes_for_1_2_3_4_cards_and_enforces_1_card_minsize(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(
+                root, lambda: None, lambda: None, quota_groups, 3,
+                open_accounts=lambda s=None: None,
+            )
+            now = datetime(2026, 12, 3, 11, 35, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (
+                    Window("5-hour", 0, "used", None),
+                    Window("7-day", 0, "used", None),
+                )),
+                Reading("Claude Code", now, (
+                    Window("Current session", 0, "used", None),
+                    Window("Current week (all models)", 22, "used", None),
+                )),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 77, "remaining", None),
+                    Window("Gemini Models / Weekly", 44, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / Weekly", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            dashboard.fit_to_content()
+            root.deiconify()
+            root.update()
+
+            def size_of():
+                w, h = (int(p) for p in root.geometry().split("+")[0].split("x"))
+                return w, h
+
+            w4, h4 = size_of()
+            self.assertEqual(dashboard.columns, 2)
+
+            dashboard.toggle_tile_visibility("agy_third_party")  # 3 cards
+            root.update()
+            w3, h3 = size_of()
+            self.assertEqual(dashboard.columns, 2)
+
+            dashboard.toggle_tile_visibility("claude")  # 2 cards (1 row)
+            root.update()
+            w2, h2 = size_of()
+            self.assertEqual(dashboard.columns, 2)
+            self.assertLess(h2, h4)
+
+            dashboard.toggle_tile_visibility("agy_gemini")  # 1 card (1 col)
+            root.update()
+            w1, h1 = size_of()
+            self.assertEqual(dashboard.columns, 1)
+            self.assertLess(w1, w2)
+
+            min_w, min_h = root.minsize()
+            card_w = dashboard.cards[0].winfo_width()
+            card_h = dashboard.cards[0].winfo_height()
+            self.assertGreaterEqual(min_w, card_w)
+            self.assertGreaterEqual(min_h, card_h + dashboard.header.winfo_height())
+        finally:
+            root.destroy()
+
+    def test_tile_layout_extensible_for_8_cards(self):
+        import tkinter as tk
+        from platform_support import normalize_hidden_tiles, normalize_tile_order
+        from quota_dashboard import QuotaDashboard
+
+        ids_8 = tuple(f"provider_{i}" for i in range(1, 9))
+        order = normalize_tile_order(["provider_5", "provider_1", "unknown"], known_ids=ids_8)
+        self.assertEqual(order, ["provider_5", "provider_1", "provider_2", "provider_3", "provider_4", "provider_6", "provider_7", "provider_8"])
+        self.assertEqual(normalize_hidden_tiles(["provider_8", "bad"], known_ids=ids_8), ["provider_8"])
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(root, lambda: None, lambda: None, quota_groups, 3)
+            self.assertEqual(dashboard._target_columns_for_count(1, 2000), 1)
+            self.assertEqual(dashboard._target_columns_for_count(4, 2000), 2)
+            self.assertEqual(dashboard._target_columns_for_count(6, 2000), 3)
+            self.assertEqual(dashboard._target_columns_for_count(8, 2000), 4)
+            self.assertEqual(dashboard._target_columns_for_count(8, 850), 2)
+            cw = dashboard.card_width
+            self.assertEqual(dashboard.columns_for_width(cw * 8 + 70, 8), 8)
+            self.assertEqual(dashboard.columns_for_width(cw * 3 + 20, 8), 3)
+            self.assertEqual(dashboard.columns_for_width(cw, 8), 1)
+            self.assertEqual(dashboard.columns_for_width(cw * 4 + 30, 4), 4)
+        finally:
+            root.destroy()
+
+    def test_dashboard_reflows_up_to_8_cols_without_stretching_cards(self):
+        import tkinter as tk
+        from quota_dashboard import QuotaDashboard
+
+        try:
+            root = tk.Tk()
+        except tk.TclError as exc:
+            self.skipTest(f"Tk unavailable: {exc}")
+        root.withdraw()
+        try:
+            dashboard = QuotaDashboard(root, lambda: None, lambda: None, quota_groups, 3)
+            now = datetime(2026, 12, 3, 11, 45, tzinfo=timezone.utc)
+            readings = [
+                Reading("Codex", now, (Window("5-hour", 0, "used", None),)),
+                Reading("Claude Code", now, (Window("Current session", 0, "used", None),)),
+                Reading("Google Antigravity", now, (
+                    Window("Gemini Models / 5-hour", 80, "remaining", None),
+                    Window("Third-party models (Claude / GPT) / 5-hour", 100, "remaining", None),
+                )),
+            ]
+            dashboard.update(readings, {r.source: r for r in readings}, [])
+            dashboard.fit_to_content()
+            root.deiconify()
+            root.update()
+
+            cw = dashboard.card_width
+            _min_w2, min_h2 = root.minsize()
+            wide_w = cw * 4 + 120
+            root.geometry(f"{wide_w}x600")
+            root.update()
+            self.assertEqual(dashboard.columns, 4)
+            _min_w4, min_h4 = root.minsize()
+            self.assertLessEqual(abs(root.winfo_height() - min_h4), 10)
+            self.assertLess(root.winfo_height(), 450)
+            for card in dashboard.cards:
+                self.assertEqual(int(card.grid_info()["row"]), 0)
+                self.assertLessEqual(card.winfo_width(), cw + 4)
+
+            narrow_w = cw + 46
+            root.geometry(f"{narrow_w}x900")
+            root.update()
+            self.assertEqual(dashboard.columns, 1)
+            min_w1, min_h1 = root.minsize()
+            self.assertGreaterEqual(min_w1, cw + 30)
+            self.assertLess(min_h4, min_h2)
+            self.assertLess(min_h2, min_h1)
+            last_card = dashboard.cards[-1]
+            self.assertLessEqual(
+                last_card.winfo_rooty() + last_card.winfo_height(),
+                dashboard.footer_wrap.winfo_rooty(),
+            )
+            for idx, card in enumerate(dashboard.cards):
+                self.assertEqual(int(card.grid_info()["row"]), idx)
+                self.assertEqual(int(card.grid_info()["column"]), 0)
+                self.assertLessEqual(card.winfo_width(), cw + 4)
+        finally:
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

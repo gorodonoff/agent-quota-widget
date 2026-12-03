@@ -14,6 +14,10 @@ from tempfile import NamedTemporaryFile
 
 _POSIX_LOCK_HANDLE = None
 APP_USER_MODEL_ID = "gorodonoff.AgentQuotas"
+DEFAULT_REFRESH_MINUTES = 3
+MIN_REFRESH_MINUTES = 1
+MAX_REFRESH_MINUTES = 1440
+DEFAULT_TILE_ORDER = ("codex", "claude", "agy_gemini", "agy_third_party")
 
 
 def app_asset_path(filename: str) -> Path:
@@ -63,33 +67,168 @@ def focus_existing_instance(title: str = "Agent Quotas") -> bool:
         return False
 
 
-def load_theme(path: Path | None = None) -> str:
+def _load_preferences(path: Path | None = None) -> dict:
     target = path or preferences_path()
     try:
         data = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return "light"
-    theme = data.get("theme") if isinstance(data, dict) else None
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _save_preferences(updates: dict, path: Path | None = None) -> bool:
+    target = path or preferences_path()
+    data = _load_preferences(target)
+    data.update(updates)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as pending:
+            temporary = Path(pending.name)
+            try:
+                json.dump(data, pending, indent=2)
+                pending.write("\n")
+                pending.close()
+                temporary.replace(target)
+                return True
+            finally:
+                temporary.unlink(missing_ok=True)
+    except OSError:
+        return False
+
+
+def load_theme(path: Path | None = None) -> str:
+    theme = _load_preferences(path).get("theme")
     return theme if theme in ("light", "dark") else "light"
 
 
 def save_theme(theme: str, path: Path | None = None) -> None:
     if theme not in ("light", "dark"):
         return
-    target = path or preferences_path()
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=target.parent, delete=False) as pending:
-            temporary = Path(pending.name)
-            try:
-                json.dump({"theme": theme}, pending, indent=2)
-                pending.write("\n")
-                pending.close()
-                temporary.replace(target)
-            finally:
-                temporary.unlink(missing_ok=True)
-    except OSError:
-        pass
+    _save_preferences({"theme": theme}, path)
+
+
+def load_refresh_minutes(path: Path | None = None, default: int = DEFAULT_REFRESH_MINUTES) -> int:
+    value = _load_preferences(path).get("refresh_minutes")
+    if type(value) is int and MIN_REFRESH_MINUTES <= value <= MAX_REFRESH_MINUTES:
+        return value
+    return default
+
+
+def save_refresh_minutes(minutes: int, path: Path | None = None) -> bool:
+    if type(minutes) is not int or not (MIN_REFRESH_MINUTES <= minutes <= MAX_REFRESH_MINUTES):
+        return False
+    return _save_preferences({"refresh_minutes": minutes}, path)
+
+
+def normalize_tile_order(order, known_ids=DEFAULT_TILE_ORDER) -> list[str]:
+    valid = tuple(known_ids)
+    valid_set = set(valid)
+    result: list[str] = []
+    if isinstance(order, (list, tuple)):
+        for item in order:
+            if isinstance(item, str) and item in valid_set and item not in result:
+                result.append(item)
+    for item in valid:
+        if item not in result:
+            result.append(item)
+    return result
+
+
+def normalize_hidden_tiles(hidden, known_ids=DEFAULT_TILE_ORDER) -> list[str]:
+    valid_set = set(known_ids)
+    result: list[str] = []
+    if isinstance(hidden, (list, tuple, set)):
+        for item in hidden:
+            if isinstance(item, str) and item in valid_set and item not in result:
+                result.append(item)
+    return result
+
+
+def load_tile_layout(path: Path | None = None, known_ids=DEFAULT_TILE_ORDER) -> tuple[list[str], list[str]]:
+    prefs = _load_preferences(path)
+    return (
+        normalize_tile_order(prefs.get("tile_order"), known_ids=known_ids),
+        normalize_hidden_tiles(prefs.get("hidden_tiles"), known_ids=known_ids),
+    )
+
+
+def save_tile_layout(
+    order: list[str],
+    hidden: list[str],
+    path: Path | None = None,
+    known_ids=DEFAULT_TILE_ORDER,
+) -> bool:
+    return _save_preferences(
+        {
+            "tile_order": normalize_tile_order(order, known_ids=known_ids),
+            "hidden_tiles": normalize_hidden_tiles(hidden, known_ids=known_ids),
+        },
+        path,
+    )
+
+
+def virtual_screen_bounds(root=None) -> tuple[int, int, int, int]:
+    """Return (left, top, right, bottom) across all active displays."""
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            left = int(user32.GetSystemMetrics(76))    # SM_XVIRTUALSCREEN
+            top = int(user32.GetSystemMetrics(77))     # SM_YVIRTUALSCREEN
+            width = int(user32.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+            height = int(user32.GetSystemMetrics(79))  # SM_CYVIRTUALSCREEN
+            if width > 0 and height > 0:
+                return (left, top, left + width, top + height)
+        except Exception:
+            pass
+    if root is not None:
+        try:
+            return (0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight()))
+        except Exception:
+            pass
+    return (0, 0, 1920, 1080)
+
+
+def validate_window_state(
+    state,
+    bounds: tuple[int, int, int, int] | None = None,
+) -> dict:
+    """Validate saved window geometry and topmost flag, dropping off-screen coordinates."""
+    if not isinstance(state, dict):
+        return {}
+    topmost = state.get("topmost") if type(state.get("topmost")) is bool else False
+    result: dict = {"topmost": topmost}
+    w = state.get("width")
+    h = state.get("height")
+    x = state.get("x")
+    y = state.get("y")
+    if (
+        type(w) is int and type(h) is int and type(x) is int and type(y) is int
+        and w >= 320 and h >= 220
+    ):
+        if bounds is not None:
+            left, top, right, bottom = bounds
+            avail_w = max(320, right - left)
+            avail_h = max(220, bottom - top)
+            w = min(w, avail_w)
+            h = min(h, avail_h)
+            if not (x + w >= left + 80 and x <= right - 80 and y >= top - 10 and y <= bottom - 40):
+                return result
+        result.update({"width": w, "height": h, "x": x, "y": y})
+    return result
+
+
+def load_window_state(path: Path | None = None) -> dict:
+    return validate_window_state(_load_preferences(path).get("window"))
+
+
+def save_window_state(state: dict, path: Path | None = None) -> bool:
+    cleaned = validate_window_state(state)
+    if not cleaned:
+        return False
+    existing = _load_preferences(path).get("window")
+    merged = dict(existing) if isinstance(existing, dict) else {}
+    merged.update(cleaned)
+    return _save_preferences({"window": validate_window_state(merged)}, path)
 
 
 def _escape_applescript(text: str) -> str:

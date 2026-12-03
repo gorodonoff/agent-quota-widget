@@ -5,6 +5,8 @@ import sys
 import tkinter as tk
 from tkinter import font, ttk
 
+from platform_support import DEFAULT_TILE_ORDER, normalize_hidden_tiles, normalize_tile_order
+
 
 THEMES = {
     "light": {
@@ -99,9 +101,18 @@ CARD_BORDER = THEMES["light"]["border"]
 DIVIDER = THEMES["light"]["divider"]
 
 PROVIDERS = ("Codex", "Claude Code", "Google Antigravity")
+MAX_GRID_DIM = 8
+CARD_GAP = 10
 AGY_TILE_TITLES = {
     "Gemini Models": "Antigravity · Gemini",
     "Third-party models (Claude / GPT)": "Antigravity · Claude / GPT",
+}
+TILE_ORDER = DEFAULT_TILE_ORDER
+TILE_LABELS = {
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "agy_gemini": "Antigravity · Gemini",
+    "agy_third_party": "Antigravity · Claude / GPT",
 }
 
 ACTIVE_FONT_FAMILY = "Segoe UI" if sys.platform == "win32" else "TkDefaultFont"
@@ -236,6 +247,9 @@ def apply_theme(root, theme_name="light"):
     style.configure("Dashboard.TSpinbox", padding=4, fieldbackground=theme["subcard"],
                     background=theme["card"], foreground=theme["ink"],
                     bordercolor=theme["border"], arrowcolor=theme["secondary"])
+    style.configure("Footer.Dashboard.TSpinbox", padding=(4, 1), fieldbackground=theme["subcard"],
+                    background=theme["card"], foreground=theme["ink"],
+                    bordercolor=theme["border"], arrowcolor=theme["secondary"], font=ui_font(8))
     style.configure("Dashboard.TEntry", padding=5, fieldbackground=theme["subcard"],
                     foreground=theme["ink"], bordercolor=theme["border"], insertcolor=theme["ink"])
     return theme
@@ -483,18 +497,27 @@ class RoundedCard(tk.Canvas):
         self.accent = accent
         self._last_w = 0
         self._last_h = 0
-        self.body = tk.Frame(self, background=theme["card"], padx=14, pady=10)
+        self._dragging = False
+        self._drop_target = False
+        self.tile_id = None
+        self.body = tk.Frame(self, background=theme["card"], padx=12, pady=8)
         self._window_id = self.create_window(2, 6, anchor="nw", window=self.body)
         self.body.bind("<Configure>", self._on_body_configure)
         self.bind("<Configure>", self._on_canvas_configure)
 
-    def sync_height(self, card_width: int | None = None) -> int:
+    def set_card_width(self, card_width: int) -> None:
+        if card_width > 12 and self.winfo_exists():
+            self._last_w = card_width
+            self.configure(width=card_width)
+            self.itemconfigure(self._window_id, width=card_width - 5)
+
+    def sync_height(self, card_width: int | None = None, *, flush: bool = True) -> int:
         if not self.winfo_exists() or not self.body.winfo_exists():
             return self._last_h
-        if card_width is not None and card_width > 12:
-            self._last_w = card_width
-            self.itemconfigure(self._window_id, width=card_width - 5)
-        self.body.update_idletasks()
+        if card_width is not None:
+            self.set_card_width(card_width)
+        if flush:
+            self.body.update_idletasks()
         if not self.winfo_exists() or not self.body.winfo_exists():
             return self._last_h
         req_h = max(60, self.body.winfo_reqheight() + 10)
@@ -505,13 +528,18 @@ class RoundedCard(tk.Canvas):
         return req_h
 
     def _on_body_configure(self, _event):
-        self.sync_height()
+        self.sync_height(flush=False)
 
     def _on_canvas_configure(self, event):
-        w = event.width
-        if w > 12 and w != self._last_w:
-            self._last_w = w
+        w = self._last_w if self._last_w > 12 else event.width
+        if w > 12:
             self.itemconfigure(self._window_id, width=w - 5)
+            self._redraw()
+
+    def set_drag_state(self, *, dragging=False, drop_target=False):
+        if self._dragging != dragging or self._drop_target != drop_target:
+            self._dragging = dragging
+            self._drop_target = drop_target
             self._redraw()
 
     def _redraw(self):
@@ -520,16 +548,27 @@ class RoundedCard(tk.Canvas):
         t = self.theme
         self.delete("bg_layer")
         draw_rounded_rect(self, 2, 3, w - 1, h - 1, 12, fill=t["shadow"], outline="", tags="bg_layer")
-        draw_rounded_rect(self, 1, 1, w - 3, h - 3, 12, fill=t["card"], outline=t["border"],
-                          width=1, tags="bg_layer")
+        border_color = t["focus_ring"] if self._drop_target else (t["muted"] if self._dragging else t["border"])
+        border_width = 2 if (self._drop_target or self._dragging) else 1
+        draw_rounded_rect(self, 1, 1, w - 3, h - 3, 12, fill=t["card"], outline=border_color,
+                          width=border_width, tags="bg_layer")
         draw_rounded_rect(self, 14, 2, max(22, w - 16), 5, 2, fill=self.accent, outline="", tags="bg_layer")
 
 
 class UsageMeter(tk.Canvas):
-    """Sleek 8px rounded usage bar with threshold-aware and provider-tinted fills."""
+    """Compact pill-shaped usage bar with high-contrast inline percentage."""
 
     def __init__(self, parent, used, accent_color, theme):
-        super().__init__(parent, height=8, borderwidth=0, highlightthickness=0, background=theme["card"])
+        self._font = font.Font(root=parent, font=ui_font(8, "bold"))
+        line_h = self._font.metrics("linespace")
+        self._bar_height = max(18, line_h + 4)
+        super().__init__(
+            parent,
+            height=self._bar_height,
+            borderwidth=0,
+            highlightthickness=0,
+            background=theme["card"],
+        )
         self.used = max(0.0, min(100.0, used))
         self.accent_color = accent_color
         self.theme = theme
@@ -537,19 +576,38 @@ class UsageMeter(tk.Canvas):
 
     def draw(self, event):
         self.delete("all")
-        width = max(8, event.width)
+        width = max(self._bar_height, event.width)
+        h = self._bar_height
         self.rounded_bar(width, self.theme["track"])
+        fill_w = 0.0
         if self.used > 0:
             tone = (
                 self.theme["danger"] if self.used >= 95
                 else self.theme["warning"] if self.used >= 80
                 else self.accent_color
             )
-            self.rounded_bar(max(8, width * self.used / 100), tone)
+            fill_w = max(float(h), width * self.used / 100.0)
+            self.rounded_bar(fill_w, tone)
+
+        label_text = f"{self.used:g}%"
+        text_w = self._font.measure(label_text)
+        cy = h / 2
+        if fill_w >= text_w + 14:
+            self.create_text(fill_w - 8, cy, text=label_text, anchor="e",
+                             fill="#FFFFFF", font=self._font)
+        else:
+            text_color = (
+                self.theme["danger_text"] if self.used >= 95
+                else self.theme["warning_text"] if self.used >= 80
+                else self.theme["ink"]
+            )
+            tx = min(max(8.0, fill_w + 6.0), max(8.0, width - text_w - 6.0))
+            self.create_text(tx, cy, text=label_text, anchor="w",
+                             fill=text_color, font=self._font)
 
     def rounded_bar(self, width, color):
-        height = 8
-        diameter = min(height, width)
+        height = self._bar_height
+        diameter = min(float(height), float(width))
         self.create_oval(0, 0, diameter, height, fill=color, outline="")
         if width > diameter:
             self.create_rectangle(diameter / 2, 0, width - diameter / 2, height, fill=color, outline="")
@@ -558,27 +616,47 @@ class UsageMeter(tk.Canvas):
 
 class QuotaDashboard:
     def __init__(self, root, refresh, edit_alerts, group_windows, refresh_minutes,
-                 open_accounts=None, sign_in=None, initial_theme="light", on_theme_change=None):
+                 open_accounts=None, sign_in=None, initial_theme="light", on_theme_change=None,
+                 on_refresh_interval_change=None, tile_order=None, hidden_tiles=None,
+                 on_layout_change=None, initial_topmost=False, on_topmost_change=None):
         self.root = root
         self.group_windows = group_windows
         self.refresh_minutes = refresh_minutes
         self.open_accounts = open_accounts
         self.sign_in = sign_in
         self.on_theme_change = on_theme_change
+        self.on_refresh_interval_change = on_refresh_interval_change
+        self.on_layout_change = on_layout_change
+        self.on_topmost_change = on_topmost_change
+        self.tile_order = normalize_tile_order(tile_order)
+        self.hidden_tiles = set(normalize_hidden_tiles(hidden_tiles))
         self.theme_name = initial_theme if initial_theme in THEMES else "light"
         self.theme = apply_theme(root, self.theme_name)
         self.status = tk.StringVar(value="Checking subscriptions…")
         self.readings = {}
         self.cached = {}
         self.cards = []
-        self.wide = True
+        self.columns = 2
         self._fitted = False
+        self._fit_after_id = None
+        self._reflow_snap_id = None
         self._rendering = False
+        self._last_minsize = None
+        self._last_checked_text = None
+        self._last_problems = []
+        self._drag_id = None
+        self._drag_origin = None
+        self._drag_active = False
+        self._drop_target_id = None
 
         provider_font = font.Font(root=root, font=ui_font(11, "bold"))
         badge_font = font.Font(root=root, font=ui_font(8, "bold"))
-        tile_width = provider_font.measure("Antigravity · Claude / GPT") + badge_font.measure("Unavailable") + 76
-        self.column_breakpoint = max(560, 2 * tile_width + 12)
+        self.card_min_width = max(
+            320,
+            provider_font.measure("Antigravity · Claude / GPT") + badge_font.measure("Unavailable") + 84,
+        )
+        self.card_width = self.card_min_width
+        self.column_breakpoint = max(560, 2 * self.card_width + CARD_GAP)
 
         t = self.theme
         self.header = tk.Frame(root, background=t["bg"])
@@ -621,6 +699,15 @@ class QuotaDashboard:
             theme=t,
         )
         self.theme_button.pack(side="right", padx=(0, 6))
+        self.cards_button = PillButton(
+            self.actions,
+            "Cards",
+            self._open_cards_menu,
+            variant="secondary",
+            background=t["bg"],
+            theme=t,
+        )
+        self.cards_button.pack(side="right", padx=(0, 6))
 
         def arrange_header(event):
             needed = self.identity.winfo_reqwidth() + self.actions.winfo_reqwidth() + 14
@@ -636,9 +723,36 @@ class QuotaDashboard:
         self.footer_rule.pack(fill="x", padx=16)
         self.footer = tk.Frame(self.footer_wrap, background=t["bg"])
         self.footer.pack(fill="x", padx=16, pady=(6, 8))
-        pinned = tk.BooleanVar(master=root)
-        ttk.Checkbutton(self.footer, text="Always on top", variable=pinned, style="Dashboard.TCheckbutton",
-                        command=lambda: root.attributes("-topmost", pinned.get())).pack(side="right", padx=(8, 0))
+        self.pinned = tk.BooleanVar(master=root, value=bool(initial_topmost))
+        if initial_topmost:
+            try:
+                root.attributes("-topmost", True)
+            except tk.TclError:
+                pass
+        ttk.Checkbutton(self.footer, text="Always on top", variable=self.pinned, style="Dashboard.TCheckbutton",
+                        command=self._toggle_topmost).pack(side="right", padx=(10, 0))
+        self.interval_wrap = tk.Frame(self.footer, background=t["bg"])
+        self.interval_wrap.pack(side="right", padx=(8, 0))
+        self.interval_prefix = label(self.interval_wrap, "Every", size=8, color=t["secondary"],
+                                     background=t["bg"], theme=t)
+        self.interval_prefix.pack(side="left", padx=(0, 4))
+        self.refresh_var = tk.StringVar(master=root, value=str(self.refresh_minutes))
+        self.interval_spin = ttk.Spinbox(
+            self.interval_wrap,
+            from_=1,
+            to=1440,
+            increment=1,
+            width=4,
+            textvariable=self.refresh_var,
+            style="Footer.Dashboard.TSpinbox",
+            command=self._commit_refresh_interval,
+        )
+        self.interval_spin.pack(side="left")
+        self.interval_spin.bind("<Return>", lambda _e: self._commit_refresh_interval())
+        self.interval_spin.bind("<FocusOut>", lambda _e: self._commit_refresh_interval())
+        self.interval_suffix = label(self.interval_wrap, "min", size=8, color=t["secondary"],
+                                     background=t["bg"], theme=t)
+        self.interval_suffix.pack(side="left", padx=(4, 0))
         self.status_label = label(self.footer, textvariable=self.status, size=8, color=t["secondary"],
                                   background=t["bg"], justify="left", anchor="w")
         self.status_label.pack(side="left", fill="x", expand=True)
@@ -673,7 +787,28 @@ class QuotaDashboard:
         root.bind("<MouseWheel>", self.scroll, add="+")
         root.bind("<Button-4>", self.scroll_linux_up, add="+")
         root.bind("<Button-5>", self.scroll_linux_down, add="+")
+        self.canvas.bind("<Destroy>", self._on_root_destroy, add="+")
         self.render()
+
+    def _on_root_destroy(self, event):
+        if event.widget is self.canvas:
+            for attr in ("_fit_after_id", "_reflow_snap_id"):
+                aid = getattr(self, attr, None)
+                if aid is not None:
+                    try:
+                        self.root.after_cancel(aid)
+                    except tk.TclError:
+                        pass
+                    setattr(self, attr, None)
+
+    def _toggle_topmost(self):
+        value = bool(self.pinned.get())
+        try:
+            self.root.attributes("-topmost", value)
+        except tk.TclError:
+            pass
+        if self.on_topmost_change is not None:
+            self.on_topmost_change(value)
 
     def toggle_theme(self):
         next_theme = "dark" if self.theme_name == "light" else "light"
@@ -686,29 +821,148 @@ class QuotaDashboard:
         self.theme = apply_theme(self.root, self.theme_name)
         t = self.theme
         for widget in (self.header, self.identity, self.actions, self.footer_wrap,
-                       self.footer, self.viewport, self.rail, self.grid):
+                       self.footer, self.interval_wrap, self.viewport, self.rail, self.grid):
             widget.configure(background=t["bg"])
         self.brand.configure(background=t["bg"])
         self.title_label.configure(background=t["bg"], foreground=t["ink"])
         self.footer_rule.configure(background=t["border"])
         self.status_label.configure(background=t["bg"], foreground=t["secondary"])
+        self.interval_prefix.configure(background=t["bg"], foreground=t["secondary"])
+        self.interval_suffix.configure(background=t["bg"], foreground=t["secondary"])
         self.canvas.configure(background=t["bg"], highlightbackground=t["bg"], highlightcolor=t["focus_ring"])
-        for btn in (self.refresh_button, self.alerts_button, self.accounts_button, self.theme_button):
+        for btn in (self.refresh_button, self.alerts_button, self.accounts_button,
+                    self.theme_button, self.cards_button):
             if btn is not None:
                 btn.set_theme(t, background=t["bg"])
         self.theme_button.configure(text="Dark" if self.theme_name == "light" else "Light")
         self.render()
 
+    @property
+    def wide(self) -> bool:
+        return self.columns >= 2
+
+    @wide.setter
+    def wide(self, value: bool) -> None:
+        self.columns = 2 if value else 1
+
+    def columns_for_width(self, available_width: int, visible_count: int) -> int:
+        max_fit = max(1, min(MAX_GRID_DIM, (available_width + CARD_GAP) // (self.card_width + CARD_GAP)))
+        return max(1, min(max(1, visible_count), MAX_GRID_DIM, max_fit))
+
+    def _target_columns_for_count(self, count: int, max_width: int | None = None) -> int:
+        if count <= 1:
+            return 1
+        avail = max_width if max_width is not None else max(800, int(self.root.winfo_screenwidth() * 0.92))
+        max_fit = max(1, min(MAX_GRID_DIM, (avail - 34 + CARD_GAP) // (self.card_width + CARD_GAP)))
+        if count <= 2:
+            return min(count, max_fit)
+        if count <= 4:
+            return min(2, max_fit)
+        if count <= 6:
+            return min(3, max_fit)
+        if count <= 8:
+            return min(4, max_fit)
+        return min(MAX_GRID_DIM, max_fit)
+
+    def _sync_header_wrap(self, width: int | None = None):
+        target = width if width is not None else self.header.winfo_width()
+        if target < 100:
+            target = self.header.winfo_reqwidth()
+        needed = self.identity.winfo_reqwidth() + self.actions.winfo_reqwidth() + 14
+        split = target < needed
+        self.actions.grid_configure(
+            row=1 if split else 0,
+            column=0 if split else 1,
+            pady=(8, 0) if split else 0,
+            sticky="w" if split else "e",
+        )
+
+    def _measure_rows_height(self) -> int:
+        row_heights: dict[int, int] = {}
+        for card in self.cards:
+            try:
+                if not card.winfo_exists():
+                    continue
+                grid_info = card.grid_info()
+                row_idx = int(grid_info.get("row", 0))
+            except tk.TclError:
+                row_idx = 0
+            card_h = getattr(card, "_last_h", 0) or card.winfo_reqheight()
+            if card_h > row_heights.get(row_idx, 0):
+                row_heights[row_idx] = card_h
+        return sum(h + (10 if row_idx > 0 else 2) for row_idx, h in sorted(row_heights.items()))
+
+    def _update_minsize(
+        self,
+        max_w: int | None = None,
+        max_h: int | None = None,
+        target_width: int | None = None,
+    ) -> tuple[int, int]:
+        scr_w = max_w if max_w is not None else max(360, int(self.root.winfo_screenwidth() * 0.92))
+        scr_h = max_h if max_h is not None else max(300, int(self.root.winfo_screenheight() * 0.88))
+        effective_w = target_width
+        if effective_w is None:
+            cur_w = self.root.winfo_width() if self.root.winfo_viewable() else 0
+            effective_w = cur_w if cur_w > 100 else (
+                self.columns * self.card_width + max(0, self.columns - 1) * CARD_GAP + 38
+            )
+        self._sync_header_wrap(effective_w - 32)
+        self.header.update_idletasks()
+        self.footer_wrap.update_idletasks()
+        header_h = max(
+            self.header.winfo_reqheight(),
+            self.header.winfo_height() if self.header.winfo_viewable() else 0,
+        ) + 21
+        footer_h = max(
+            self.footer_wrap.winfo_reqheight(),
+            self.footer_wrap.winfo_height() if self.footer_wrap.winfo_viewable() else 0,
+        ) + 8
+        rows_h = self._measure_rows_height() or 120
+        min_w = min(max(self.card_width + 38, self.actions.winfo_reqwidth() + 40, 360), scr_w)
+        min_h = min(max(header_h + rows_h + footer_h + 14, 220), scr_h)
+        target = (min_w, min_h)
+        if target != self._last_minsize:
+            self._last_minsize = target
+            try:
+                self.root.minsize(min_w, min_h)
+            except tk.TclError:
+                pass
+        return target
+
     def update_scroll_region(self, _event=None):
         self.canvas.configure(scrollregion=self.canvas.bbox(self.container))
 
+    def _snap_height_to_rows(self) -> None:
+        self._reflow_snap_id = None
+        try:
+            if not self.root.winfo_exists() or not self.root.winfo_viewable():
+                return
+            cur_w = self.root.winfo_width()
+            min_w, min_h = self._update_minsize(target_width=cur_w)
+            cur_h = self.root.winfo_height()
+            if cur_h != min_h or cur_w < min_w:
+                self.root.geometry(
+                    f"{max(cur_w, min_w)}x{min_h}+{self.root.winfo_x()}+{self.root.winfo_y()}"
+                )
+                self.update_scroll_region()
+        except tk.TclError:
+            pass
+
     def resize(self, event):
-        self.canvas.itemconfigure(self.container, width=event.width - 2)
+        self.canvas.itemconfigure(self.container, width=max(event.width - 2, self.card_width))
         if not self._rendering:
-            wide = event.width >= self.column_breakpoint
-            if self.wide != wide:
-                self.wide = wide
+            visible_count = max(1, len([c for c in self.cards if getattr(c, "tile_id", None)]))
+            new_cols = self.columns_for_width(event.width, visible_count)
+            if self.columns != new_cols:
+                self.columns = new_cols
                 self.render()
+                self._snap_height_to_rows()
+                if self._reflow_snap_id is not None:
+                    try:
+                        self.root.after_cancel(self._reflow_snap_id)
+                    except tk.TclError:
+                        pass
+                self._reflow_snap_id = self.root.after(60, self._snap_height_to_rows)
         self.update_scroll_region()
 
     def _owns_scroll_target(self, widget):
@@ -733,52 +987,95 @@ class QuotaDashboard:
         self.refresh_button.configure(state="disabled", text="Checking…")
 
     def _fit_if_needed(self):
+        self._fit_after_id = None
         if not self._fitted:
             self.fit_to_content()
+
+    def _format_status_text(self):
+        if self._last_problems:
+            return "  ·  ".join(self._last_problems)
+        if self._last_checked_text:
+            return f"Checked {self._last_checked_text}  ·  every {self.refresh_minutes} min"
+        return f"Auto-refreshes every {self.refresh_minutes} min"
+
+    def set_refresh_minutes(self, minutes: int) -> None:
+        self.refresh_minutes = minutes
+        self.refresh_var.set(str(minutes))
+        if getattr(self.refresh_button, "_text", None) != "Checking…":
+            self.status.set(self._format_status_text())
+
+    def _commit_refresh_interval(self) -> None:
+        raw = self.refresh_var.get().strip()
+        if raw.isascii() and raw.isdigit():
+            value = int(raw)
+            if 1 <= value <= 1440:
+                if value != self.refresh_minutes:
+                    self.set_refresh_minutes(value)
+                    if self.on_refresh_interval_change is not None:
+                        self.on_refresh_interval_change(value)
+                else:
+                    self.refresh_var.set(str(value))
+                return
+        self.refresh_var.set(str(self.refresh_minutes))
 
     def update(self, readings, cached, problems):
         self.readings = {reading.source: reading for reading in readings}
         self.cached = cached
-        if problems:
-            text = "  ·  ".join(problems)
-        elif readings:
-            last = max(reading.checked_at for reading in readings).astimezone().strftime("%H:%M")
-            text = f"Checked {last}  ·  every {self.refresh_minutes} min"
-        else:
-            text = f"Auto-refreshes every {self.refresh_minutes} min"
-        self.status.set(text)
+        self._last_problems = list(problems)
+        self._last_checked_text = (
+            max(reading.checked_at for reading in readings).astimezone().strftime("%H:%M")
+            if readings else None
+        )
+        self.status.set(self._format_status_text())
         self.refresh_button.configure(state="normal", text="Refresh")
         self.render()
-        if not self._fitted and self.readings:
-            self.root.after_idle(self._fit_if_needed)
+        if not self._fitted and self.readings and self._fit_after_id is None:
+            self._fit_after_id = self.root.after_idle(self._fit_if_needed)
 
     def fit_to_content(self):
-        """Auto-size the window once so all 4 Bento panels fit without vertical scrolling."""
+        """Auto-size the window snugly to fit fixed-width cards (1-8 cols / 1-8 rows)."""
         try:
             if not self.root.winfo_exists():
                 return
-            if not self.wide:
-                self.wide = True
+            visible_count = len(self._tile_specs())
+            max_w = max(360, int(self.root.winfo_screenwidth() * 0.92))
+            max_h = max(300, int(self.root.winfo_screenheight() * 0.88))
+            target_cols = self._target_columns_for_count(visible_count, max_w)
+            if self.columns != target_cols:
+                self.columns = target_cols
                 self.render()
             self.root.update_idletasks()
-            target_w = max(760, self.column_breakpoint + 64, self.header.winfo_reqwidth() + 40)
-            max_w = max(480, int(self.root.winfo_screenwidth() * 0.92))
-            final_w = min(target_w, max_w)
-            inner_w = max(200, final_w - 34)
+
+            cols = max(1, min(target_cols, MAX_GRID_DIM, max(1, visible_count)))
+            grid_needed_w = cols * self.card_width + max(0, cols - 1) * CARD_GAP
+            desired_w = max(
+                grid_needed_w + 38,
+                self.identity.winfo_reqwidth() + 48,
+                self.actions.winfo_reqwidth() + 40,
+                380,
+            )
+            if cols >= 2:
+                desired_w = max(desired_w, self.header.winfo_reqwidth() + 40)
+
+            final_w = min(desired_w, max_w)
+            self._sync_header_wrap(final_w - 32)
+            inner_w = max(self.card_width, final_w - 34)
             self.canvas.itemconfigure(self.container, width=inner_w)
-            card_w = max(200, (inner_w - 10) // 2)
+
+            for card in self.cards:
+                if hasattr(card, "set_card_width"):
+                    card.set_card_width(self.card_width)
+            self.root.update_idletasks()
             row_heights: dict[int, int] = {}
             for card in self.cards:
                 grid_info = card.grid_info()
                 row_idx = int(grid_info.get("row", 0))
-                col_span = int(grid_info.get("columnspan", 1))
-                tile_w = max(200, inner_w - 2) if col_span > 1 else card_w
-                card_h = card.sync_height(tile_w) if hasattr(card, "sync_height") else card.winfo_reqheight()
+                card_h = card.sync_height(flush=False) if hasattr(card, "sync_height") else card.winfo_reqheight()
                 if card_h > row_heights.get(row_idx, 0):
                     row_heights[row_idx] = card_h
             self.root.update_idletasks()
             rows_h = sum(
-                h + (12 if row_idx > 0 else 2)
+                h + (10 if row_idx > 0 else 2)
                 for row_idx, h in sorted(row_heights.items())
             )
             grid_h = self.grid.winfo_reqheight()
@@ -786,32 +1083,229 @@ class QuotaDashboard:
             header_h = self.header.winfo_reqheight() + 21
             footer_h = self.footer_wrap.winfo_reqheight() + 6
             target_h = header_h + content_h + footer_h + 10
-            max_h = max(420, int(self.root.winfo_screenheight() * 0.88))
-            final_h = min(max(target_h, 300), max_h)
-            self.root.geometry(f"{final_w}x{final_h}")
+            min_w, min_h = self._update_minsize(max_w, max_h, target_width=final_w)
+            final_w = max(final_w, min_w)
+            final_h = min(max(target_h, min_h), max_h)
+            if self.root.winfo_viewable():
+                self.root.geometry(f"{final_w}x{final_h}+{self.root.winfo_x()}+{self.root.winfo_y()}")
+            else:
+                self.root.geometry(f"{final_w}x{final_h}")
             self.update_scroll_region()
             if self.readings:
                 self._fitted = True
         except tk.TclError:
             pass
 
+    def _apply_layout_change(self):
+        max_w = max(360, int(self.root.winfo_screenwidth() * 0.92))
+        visible_count = len(self._tile_specs())
+        self.columns = self._target_columns_for_count(visible_count, max_w)
+        self.render()
+        self.fit_to_content()
+        if self.on_layout_change is not None:
+            self.on_layout_change(list(self.tile_order), sorted(self.hidden_tiles))
+
+    def reorder_tile(self, source_id: str, target_id: str) -> bool:
+        if source_id not in self.tile_order or target_id not in self.tile_order or source_id == target_id:
+            return False
+        target_index = self.tile_order.index(target_id)
+        self.tile_order.remove(source_id)
+        self.tile_order.insert(target_index, source_id)
+        self._apply_layout_change()
+        return True
+
+    def toggle_tile_visibility(self, tile_id: str) -> None:
+        if tile_id not in TILE_LABELS:
+            return
+        if tile_id in self.hidden_tiles:
+            self.hidden_tiles.remove(tile_id)
+        else:
+            self.hidden_tiles.add(tile_id)
+        self._apply_layout_change()
+
+    def show_all_tiles(self) -> None:
+        if self.hidden_tiles:
+            self.hidden_tiles.clear()
+            self._apply_layout_change()
+
+    def reset_layout(self) -> None:
+        self.tile_order = list(TILE_ORDER)
+        self.hidden_tiles.clear()
+        self._apply_layout_change()
+
+    def _open_cards_menu(self):
+        t = self.theme
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            background=t["card"],
+            foreground=t["ink"],
+            activebackground=t["sec_hover"],
+            activeforeground=t["ink"],
+        )
+        for tile_id in self.tile_order:
+            var = tk.BooleanVar(master=self.root, value=tile_id not in self.hidden_tiles)
+            menu.add_checkbutton(
+                label=TILE_LABELS[tile_id],
+                variable=var,
+                command=lambda tid=tile_id: self.toggle_tile_visibility(tid),
+            )
+        menu.add_separator()
+        menu.add_command(
+            label="Show all cards",
+            state="normal" if self.hidden_tiles else "disabled",
+            command=self.show_all_tiles,
+        )
+        menu.add_command(label="Reset order", command=self.reset_layout)
+        x = self.cards_button.winfo_rootx()
+        y = self.cards_button.winfo_rooty() + self.cards_button.winfo_height() + 4
+        try:
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _open_card_context_menu(self, event, tile_id: str, title_text: str):
+        t = self.theme
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            background=t["card"],
+            foreground=t["ink"],
+            activebackground=t["sec_hover"],
+            activeforeground=t["ink"],
+        )
+        menu.add_command(
+            label=f"Hide {title_text}",
+            command=lambda tid=tile_id: self.toggle_tile_visibility(tid),
+        )
+        if self.hidden_tiles:
+            menu.add_command(label="Show all cards", command=self.show_all_tiles)
+        menu.add_command(label="Reset order", command=self.reset_layout)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _start_drag(self, event, tile_id: str):
+        self._drag_id = tile_id
+        self._drag_origin = (event.x_root, event.y_root)
+        self._drag_active = False
+        self._drop_target_id = None
+
+    def _hit_test_card(self, x_root: int, y_root: int, exclude_id: str | None = None):
+        for card in self.cards:
+            cid = getattr(card, "tile_id", None)
+            if not cid or cid == exclude_id or not card.winfo_exists():
+                continue
+            cx = card.winfo_rootx()
+            cy = card.winfo_rooty()
+            cw = card.winfo_width()
+            ch = card.winfo_height()
+            if cx <= x_root <= cx + cw and cy <= y_root <= cy + ch:
+                return cid
+        return None
+
+    def _drag_motion(self, event):
+        if not self._drag_id or self._drag_origin is None:
+            return
+        dx = abs(event.x_root - self._drag_origin[0])
+        dy = abs(event.y_root - self._drag_origin[1])
+        if not self._drag_active:
+            if dx + dy < 8:
+                return
+            self._drag_active = True
+        target_id = self._hit_test_card(event.x_root, event.y_root, exclude_id=self._drag_id)
+        self._drop_target_id = target_id
+        for card in self.cards:
+            cid = getattr(card, "tile_id", None)
+            if hasattr(card, "set_drag_state"):
+                card.set_drag_state(dragging=(cid == self._drag_id), drop_target=(cid == target_id))
+
+    def _end_drag(self, event):
+        source_id = self._drag_id
+        was_active = self._drag_active
+        target_id = self._drop_target_id
+        if was_active and source_id and event is not None:
+            hit = self._hit_test_card(event.x_root, event.y_root, exclude_id=source_id)
+            if hit:
+                target_id = hit
+        self._drag_id = None
+        self._drag_origin = None
+        self._drag_active = False
+        self._drop_target_id = None
+        for card in self.cards:
+            if hasattr(card, "set_drag_state"):
+                card.set_drag_state(dragging=False, drop_target=False)
+        if was_active and source_id and target_id and source_id != target_id:
+            self.reorder_tile(source_id, target_id)
+
+    def _bind_card_interactions(self, widget, tile_id: str, title_text: str):
+        if isinstance(widget, PillButton):
+            return
+        widget.bind("<ButtonPress-1>", lambda e, tid=tile_id: self._start_drag(e, tid), add="+")
+        widget.bind("<B1-Motion>", self._drag_motion, add="+")
+        widget.bind("<ButtonRelease-1>", self._end_drag, add="+")
+        widget.bind(
+            "<Button-3>",
+            lambda e, tid=tile_id, ttl=title_text: self._open_card_context_menu(e, tid, ttl),
+            add="+",
+        )
+        if sys.platform == "darwin":
+            widget.bind(
+                "<Button-2>",
+                lambda e, tid=tile_id, ttl=title_text: self._open_card_context_menu(e, tid, ttl),
+                add="+",
+            )
+        for child in widget.winfo_children():
+            self._bind_card_interactions(child, tile_id, title_text)
+
     def _tile_specs(self):
-        tiles = []
         provider_styles = self.theme["providers"]
+        specs_by_id = {}
+
+        agy_split = False
         for source in PROVIDERS:
             initial, tint, accent, bar_color = provider_styles[source]
             reading = self.readings.get(source)
             data = self.cached.get(source) if (reading and reading.error) else reading
             groups = self.group_windows(data) if data else {}
-            if source == "Google Antigravity" and data and len(groups) >= 2:
+            if source == "Codex":
+                windows = [item for group_windows in groups.values() for item in group_windows]
+                specs_by_id["codex"] = ("codex", source, source, initial, tint, accent, bar_color, reading, data, windows, False)
+            elif source == "Claude Code":
+                windows = [item for group_windows in groups.values() for item in group_windows]
+                specs_by_id["claude"] = ("claude", source, source, initial, tint, accent, bar_color, reading, data, windows, False)
+            elif source == "Google Antigravity" and data and len(groups) >= 2:
+                agy_split = True
                 for group_name, windows in groups.items():
+                    tile_id = "agy_gemini" if group_name == "Gemini Models" else "agy_third_party"
                     title = AGY_TILE_TITLES.get(group_name, f"Antigravity · {group_name}")
-                    tiles.append((source, title, initial, tint, accent, bar_color, reading, data, windows, False))
+                    specs_by_id[tile_id] = (tile_id, source, title, initial, tint, accent, bar_color, reading, data, windows, False)
             else:
                 windows = [item for group_windows in groups.values() for item in group_windows]
-                span_two = source == "Google Antigravity"
-                tiles.append((source, source, initial, tint, accent, bar_color, reading, data, windows, span_two))
+                fallback_id = "agy_gemini" if "agy_gemini" not in self.hidden_tiles else "agy_third_party"
+                specs_by_id[fallback_id] = (fallback_id, source, source, initial, tint, accent, bar_color, reading, data, windows, False)
+
+        tiles = [
+            specs_by_id[tile_id]
+            for tile_id in self.tile_order
+            if tile_id in specs_by_id and tile_id not in self.hidden_tiles
+        ]
+        if len(tiles) % 2 == 1 and not agy_split and tiles[-1][0] in ("agy_gemini", "agy_third_party"):
+            last = tiles[-1]
+            tiles[-1] = (*last[:10], True)
         return tiles
+
+    def _make_empty_placeholder(self):
+        t = self.theme
+        shell = RoundedCard(self.grid, t, t["secondary"])
+        inner = shell.body
+        label(inner, "All model cards are hidden.", size=10, bold=True, theme=t).pack(anchor="w")
+        label(inner, "Use Cards above to choose which subscriptions to show.",
+              size=8, color=t["secondary"], theme=t).pack(anchor="w", pady=(3, 8))
+        PillButton(inner, "Show all cards", self.show_all_tiles, variant="primary",
+                   background=t["card"], theme=t).pack(anchor="w")
+        return shell
 
     def render(self):
         if self._rendering:
@@ -821,45 +1315,41 @@ class QuotaDashboard:
             for card in self.cards:
                 card.destroy()
             self.cards.clear()
-            self.grid.columnconfigure(0, weight=1, uniform="provider")
-            self.grid.columnconfigure(1, weight=int(bool(self.wide)), uniform="provider" if self.wide else "")
             tiles = self._tile_specs()
-            canvas_w = self.canvas.winfo_width()
-            if canvas_w < 100:
-                canvas_w = max(760, self.column_breakpoint + 64) - 34
-            placed: list[tuple[object, int]] = []
-            row = 0
-            col = 0
-            for index, spec in enumerate(tiles):
-                tile = self.make_tile(*spec)
-                self.cards.append(tile)
-                span_two = spec[9]
-                if self.wide:
-                    if span_two:
-                        if col != 0:
-                            row += 1
-                            col = 0
-                        tile.grid(row=row, column=0, columnspan=2, sticky="ew",
-                                  pady=(10 if row else 0, 2))
+            cols = max(1, min(self.columns, MAX_GRID_DIM, len(tiles))) if tiles else 1
+            for col_idx in range(MAX_GRID_DIM):
+                self.grid.columnconfigure(col_idx, weight=0, minsize=0, uniform="")
+
+            placed: list[object] = []
+            if not tiles:
+                placeholder = self._make_empty_placeholder()
+                self.cards.append(placeholder)
+                placeholder.grid(row=0, column=0, sticky="nw", pady=(0, 2))
+                placed.append(placeholder)
+            else:
+                row = 0
+                col = 0
+                for spec in tiles:
+                    tile = self.make_tile(*spec)
+                    self.cards.append(tile)
+                    left_pad = 0 if col == 0 else CARD_GAP // 2
+                    right_pad = 0 if col == cols - 1 else CARD_GAP // 2
+                    pady = (8 if row else 0, 2)
+                    tile.grid(row=row, column=col, sticky="nw",
+                              padx=(left_pad, right_pad), pady=pady)
+                    col += 1
+                    if col == cols:
                         row += 1
-                        tile_w = max(200, canvas_w - 2)
-                    else:
-                        padx = (0, 5) if col == 0 else (5, 0)
-                        pady = (10 if row else 0, 2)
-                        tile.grid(row=row, column=col, sticky="nsew", padx=padx, pady=pady)
-                        col += 1
-                        if col == 2:
-                            row += 1
-                            col = 0
-                        tile_w = max(200, (canvas_w - 10) // 2)
-                else:
-                    tile.grid(row=index, column=0, sticky="ew",
-                              pady=(8 if index else 0, 2 if index == len(tiles) - 1 else 0))
-                    tile_w = max(200, canvas_w - 2)
-                placed.append((tile, tile_w))
-            for tile, tile_w in placed:
+                        col = 0
+                    placed.append(tile)
+            for tile in placed:
+                if hasattr(tile, "set_card_width"):
+                    tile.set_card_width(self.card_width)
+            self.grid.update_idletasks()
+            for tile in placed:
                 if hasattr(tile, "sync_height"):
-                    tile.sync_height(tile_w)
+                    tile.sync_height(flush=False)
+            self._update_minsize()
             self.update_scroll_region()
         finally:
             self._rendering = False
@@ -873,18 +1363,23 @@ class QuotaDashboard:
             except Exception as error:
                 self.status.set(str(error))
 
-    def make_tile(self, source, title_text, initial, tint, accent, bar_color,
+    def make_tile(self, tile_id, source, title_text, initial, tint, accent, bar_color,
                   reading, data, windows, _span_two):
         t = self.theme
         shell = RoundedCard(self.grid, t, accent)
+        shell.tile_id = tile_id
         inner = shell.body
 
-        header = tk.Frame(inner, background=t["card"])
+        header = tk.Frame(inner, background=t["card"], cursor="fleur")
         header.pack(fill="x")
-        header.columnconfigure(1, weight=1)
-        ProviderBadge(header, initial, tint, accent, background=t["card"]).grid(row=0, column=0)
-        title = label(header, title_text, size=11, bold=True, theme=t, anchor="w", justify="left")
-        title.grid(row=0, column=1, sticky="ew", padx=(8, 6))
+        header.columnconfigure(2, weight=1)
+        grip = label(header, "⋮⋮", size=9, bold=True, color=t["muted"], theme=t, cursor="fleur")
+        grip.grid(row=0, column=0, padx=(0, 5))
+        badge_widget = ProviderBadge(header, initial, tint, accent, background=t["card"])
+        badge_widget.configure(cursor="fleur")
+        badge_widget.grid(row=0, column=1)
+        title = label(header, title_text, size=11, bold=True, theme=t, anchor="w", justify="left", cursor="fleur")
+        title.grid(row=0, column=2, sticky="ew", padx=(8, 6))
         wrap_to_width(title)
 
         if reading is None:
@@ -896,9 +1391,11 @@ class QuotaDashboard:
                 badge_text, dot, text_color, fill = "Unavailable", t["danger"], t["danger_text"], t["danger_bg"]
         else:
             badge_text, dot, text_color, fill = "Updated", t["success"], t["success_text"], t["success_bg"]
-        StatusPill(header, badge_text, dot, text_color, fill, background=t["card"]).grid(row=0, column=2)
+        status_pill = StatusPill(header, badge_text, dot, text_color, fill, background=t["card"])
+        status_pill.configure(cursor="fleur")
+        status_pill.grid(row=0, column=3)
 
-        tk.Frame(inner, height=1, background=t["divider"]).pack(fill="x", pady=(8, 0))
+        tk.Frame(inner, height=1, background=t["divider"]).pack(fill="x", pady=(6, 0))
 
         if reading and reading.error:
             if data:
@@ -907,7 +1404,7 @@ class QuotaDashboard:
             else:
                 message = reading.error
             error = label(inner, message, size=8, color=text_color, theme=t, justify="left", anchor="w")
-            error.pack(fill="x", pady=(7, 0))
+            error.pack(fill="x", pady=(6, 0))
             wrap_to_width(error)
             if not data and (self.open_accounts is not None or self.sign_in is not None):
                 btn_row = tk.Frame(inner, background=t["card"])
@@ -920,16 +1417,17 @@ class QuotaDashboard:
             today = datetime.now().astimezone().date()
             for idx, (win_label, window) in enumerate(windows):
                 if idx > 0:
-                    tk.Frame(inner, height=1, background=t["divider"]).pack(fill="x", pady=(8, 6))
-                self.show_metric(inner, win_label, window, today, bar_color, top_pad=8 if idx == 0 else 0)
+                    tk.Frame(inner, height=1, background=t["divider"]).pack(fill="x", pady=(6, 5))
+                self.show_metric(inner, win_label, window, today, bar_color, top_pad=6 if idx == 0 else 0)
         elif data:
             label(inner, "No quota windows available", size=8, color=t["secondary"], theme=t).pack(
-                anchor="w", pady=(8, 0)
+                anchor="w", pady=(6, 0)
             )
         elif reading is None:
             label(inner, "Waiting for reading…", size=8, color=t["secondary"], theme=t).pack(
-                anchor="w", pady=(8, 0)
+                anchor="w", pady=(6, 0)
             )
+        self._bind_card_interactions(shell, tile_id, title_text)
         return shell
 
     def show_metric(self, parent, title, window, today, bar_color, *, top_pad=0):
@@ -938,24 +1436,12 @@ class QuotaDashboard:
         metric.pack(fill="x", pady=(top_pad, 0))
         row = tk.Frame(metric, background=t["card"])
         row.pack(fill="x")
-        used = window.used_percent
-        if used >= 95:
-            tone, pill_bg = t["danger_text"], t["danger_bg"]
-        elif used >= 80:
-            tone, pill_bg = t["warning_text"], t["warning_bg"]
-        else:
-            tone, pill_bg = t["ink"], t["card"]
-        amount = tk.Frame(row, background=pill_bg, padx=5 if pill_bg != t["card"] else 0,
-                          pady=1 if pill_bg != t["card"] else 0)
-        amount.pack(side="right", anchor="s")
-        label(amount, f"{used:g}%", size=14, bold=True, color=tone, background=pill_bg, theme=t).pack(side="left")
-        label(amount, "used", size=8, color=tone if pill_bg != t["card"] else t["secondary"],
-              background=pill_bg, theme=t).pack(side="left", pady=(4, 0), padx=(3, 0))
+        reset_text = reset_description(window, today)
+        if reset_text == "Time unavailable":
+            reset_text = "—"
+        reset_label = label(row, reset_text, size=8, color=t["secondary"], theme=t, anchor="e")
+        reset_label.pack(side="right", padx=(6, 0))
         title_label = label(row, title, size=9, bold=True, color=t["body"], theme=t, anchor="w", justify="left")
-        title_label.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        title_label.pack(side="left", fill="x", expand=True)
         wrap_to_width(title_label)
-        UsageMeter(metric, used, bar_color, t).pack(fill="x", pady=(4, 3))
-        reset = label(metric, f"Resets  ·  {reset_description(window, today)}",
-                      size=8, color=t["secondary"], theme=t, anchor="w", justify="left")
-        reset.pack(fill="x")
-        wrap_to_width(reset)
+        UsageMeter(metric, window.used_percent, bar_color, t).pack(fill="x", pady=(3, 0))

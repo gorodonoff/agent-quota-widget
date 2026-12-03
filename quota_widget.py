@@ -26,18 +26,21 @@ from notification_channels import (
     load_channels, save_channels, send_external_channel,
 )
 from platform_support import (
-    app_asset_path, apply_window_chrome, apply_window_icon_win32, claim_instance,
-    enable_dpi_awareness, error_log_path, focus_existing_instance,
-    install_desktop_shortcut, launch_in_terminal, load_theme, readings_cache_path,
-    save_theme, set_windows_app_id, show_desktop_notification,
+    DEFAULT_REFRESH_MINUTES, app_asset_path, apply_window_chrome,
+    apply_window_icon_win32, claim_instance, enable_dpi_awareness,
+    error_log_path, focus_existing_instance, install_desktop_shortcut,
+    launch_in_terminal, load_refresh_minutes, load_theme, load_tile_layout,
+    load_window_state, readings_cache_path, save_refresh_minutes, save_theme,
+    save_tile_layout, save_window_state, set_windows_app_id,
+    show_desktop_notification, validate_window_state, virtual_screen_bounds,
 )
 from quota_alerts import AlertRule, load_rules, save_rules, settings_path
 from system_tray import format_tray_tooltip, start_tray
 
 
-CODEX_TIMEOUT = 15
+CODEX_TIMEOUT = 30
 CLI_TIMEOUT = 30
-REFRESH_MINUTES = 15
+REFRESH_MINUTES = DEFAULT_REFRESH_MINUTES
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 CLAUDE_WINDOW = re.compile(
     r"^(Current (?:session|week)(?: \([\w /+.-]+\))?):\s*(\d{1,3}(?:\.\d+)?)% used"
@@ -240,9 +243,9 @@ def codex_executable() -> str:
     raise SourceError("Unable to locate the Codex executable.")
 
 
-def read_codex() -> tuple[Window, ...]:
+def _read_codex_once(executable: str) -> tuple[Window, ...]:
     with subprocess.Popen(
-        [codex_executable(), "app-server"],
+        [executable, "app-server"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
     ) as process:
@@ -289,7 +292,32 @@ def read_codex() -> tuple[Window, ...]:
             return parse_codex(receive(2))
         finally:
             process.terminate()
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
             reader.join(timeout=1)
+
+
+def read_codex() -> tuple[Window, ...]:
+    executable = codex_executable()
+    last_error: Exception | None = None
+    for attempt in range(2):
+        try:
+            return _read_codex_once(executable)
+        except SourceError as error:
+            if "rejected" in str(error) or attempt == 1:
+                raise
+            last_error = error
+        except OSError as error:
+            if attempt == 1:
+                raise
+            last_error = error
+    raise last_error or SourceError("Codex app-server timed out.")
 
 
 def run_cli(executable: str, args: list[str]) -> str:
@@ -991,6 +1019,7 @@ def show_widget() -> None:
     queued: Queue = Queue()
     last_success: dict[str, Reading] = load_cached_readings(cache_path)
     latest_readings: dict[str, Reading] = dict(last_success)
+    refresh_minutes = load_refresh_minutes(default=REFRESH_MINUTES)
     next_refresh = None
 
     def show_results() -> None:
@@ -1023,7 +1052,7 @@ def show_widget() -> None:
             problems.append("Notification delivery failed")
         dashboard.update(readings, last_success, problems)
         tray.update_tooltip(format_tray_tooltip(readings))
-        next_refresh = root.after(REFRESH_MINUTES * 60 * 1000, refresh)
+        next_refresh = root.after(refresh_minutes * 60 * 1000, refresh)
 
     def refresh() -> None:
         nonlocal next_refresh
@@ -1038,19 +1067,67 @@ def show_widget() -> None:
         save_theme(theme_name)
         apply_window_chrome(root, theme_name == "dark")
 
+    def handle_refresh_interval_change(minutes: int) -> None:
+        nonlocal refresh_minutes, next_refresh
+        refresh_minutes = minutes
+        save_refresh_minutes(minutes)
+        if next_refresh is not None:
+            root.after_cancel(next_refresh)
+            next_refresh = root.after(refresh_minutes * 60 * 1000, refresh)
+
+    tile_order, hidden_tiles = load_tile_layout()
+    saved_window = validate_window_state(load_window_state(), virtual_screen_bounds(root))
+    restoring = True
+    save_after_id = None
+
+    def persist_window_state() -> None:
+        state: dict = {"topmost": bool(dashboard.pinned.get())}
+        try:
+            if root.winfo_exists() and root.state() == "normal":
+                w = root.winfo_width()
+                h = root.winfo_height()
+                x = root.winfo_x()
+                y = root.winfo_y()
+                if w >= 440 and h >= 300:
+                    state.update({"width": w, "height": h, "x": x, "y": y})
+        except tk.TclError:
+            pass
+        save_window_state(state)
+
+    def schedule_window_save(_event=None) -> None:
+        nonlocal save_after_id
+        if restoring:
+            return
+        if save_after_id is not None:
+            try:
+                root.after_cancel(save_after_id)
+            except tk.TclError:
+                pass
+        save_after_id = root.after(400, persist_window_state)
+
+    def handle_layout_change(order: list[str], hidden: list[str]) -> None:
+        save_tile_layout(order, hidden)
+        persist_window_state()
+
     dashboard = QuotaDashboard(
         root, refresh,
         lambda: edit_alerts(
             root, rules, last_success.values(), save, notify,
             channels=channels, save_channels_cb=save_ch, theme=dashboard.theme,
         ),
-        quota_groups, REFRESH_MINUTES,
+        quota_groups, refresh_minutes,
         open_accounts=lambda source=None: manage_accounts(
             root, latest_readings, last_success, refresh, source, theme=dashboard.theme
         ),
         sign_in=launch_login,
         initial_theme=initial_theme,
         on_theme_change=handle_theme_change,
+        on_refresh_interval_change=handle_refresh_interval_change,
+        tile_order=tile_order,
+        hidden_tiles=hidden_tiles,
+        on_layout_change=handle_layout_change,
+        initial_topmost=bool(saved_window.get("topmost", False)),
+        on_topmost_change=lambda _val: persist_window_state(),
     )
 
     def show_window() -> None:
@@ -1067,17 +1144,22 @@ def show_widget() -> None:
         except tk.TclError:
             root.focus_set()
 
+    def hide_to_tray() -> None:
+        persist_window_state()
+        root.withdraw()
+
     def toggle_window() -> None:
         try:
             visible = root.state() == "normal" and bool(root.winfo_viewable())
         except tk.TclError:
             visible = False
         if visible:
-            root.withdraw()
+            hide_to_tray()
         else:
             show_window()
 
     def quit_app() -> None:
+        persist_window_state()
         tray.stop()
         try:
             root.destroy()
@@ -1090,7 +1172,7 @@ def show_widget() -> None:
         on_quit=lambda: root.after(0, quit_app),
     )
     if tray.active:
-        root.protocol("WM_DELETE_WINDOW", root.withdraw)
+        root.protocol("WM_DELETE_WINDOW", hide_to_tray)
         root.bind("<Control-q>", lambda _event: quit_app())
     else:
         root.protocol("WM_DELETE_WINDOW", quit_app)
@@ -1099,10 +1181,27 @@ def show_widget() -> None:
         cached_list = list(last_success.values())
         dashboard.update(cached_list, last_success, [])
         tray.update_tooltip(format_tray_tooltip(cached_list))
-    dashboard.fit_to_content()
+    if all(k in saved_window for k in ("width", "height", "x", "y")):
+        w, h, x, y = saved_window["width"], saved_window["height"], saved_window["x"], saved_window["y"]
+        visible_count = len(dashboard._tile_specs())
+        max_w = max(360, int(root.winfo_screenwidth() * 0.92))
+        max_h = max(300, int(root.winfo_screenheight() * 0.88))
+        dashboard.columns = dashboard.columns_for_width(w - 34, visible_count or 1)
+        dashboard.render()
+        min_w, min_h = dashboard._update_minsize(max_w, max_h)
+        w = max(w, min_w)
+        h = max(h, min_h)
+        dashboard._fitted = True
+        root.geometry(f"{w}x{h}+{x}+{y}")
+        dashboard.update_scroll_region()
+    else:
+        dashboard.fit_to_content()
     root.deiconify()
     apply_window_chrome(root, dashboard.theme_name == "dark")
     apply_window_icon_win32(root, ico_path)
+    root.update_idletasks()
+    restoring = False
+    root.bind("<Configure>", schedule_window_save, add="+")
     root.lift()
     refresh()
     try:
