@@ -1075,6 +1075,81 @@ class SystemTrayTests(unittest.TestCase):
         finally:
             root.destroy()
 
+    def test_read_claude_disables_hooks_and_session_persistence(self):
+        from quota_widget import read_claude
+
+        payload = json.dumps({
+            "type": "result",
+            "subtype": "success",
+            "is_error": False,
+            "result": "Current session: 12% used",
+        })
+        with patch("quota_widget.run_cli", return_value=payload) as mock_run:
+            windows = read_claude()
+
+        mock_run.assert_called_once()
+        exe, args = mock_run.call_args[0]
+        self.assertEqual(exe, "claude")
+        self.assertIn("--strict-mcp-config", args)
+        self.assertIn("--no-session-persistence", args)
+        self.assertIn("--settings", args)
+        settings_idx = args.index("--settings")
+        self.assertEqual(json.loads(args[settings_idx + 1]), {"disableAllHooks": True})
+        self.assertEqual(args[args.index("--tools") + 1], "")
+        self.assertEqual(args[args.index("--output-format") + 1], "json")
+        self.assertEqual(len(windows), 1)
+        self.assertEqual(windows[0].label, "Current session")
+
+    def test_hidden_subprocess_kwargs_platform_behavior(self):
+        import subprocess
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        import quota_widget
+
+        fake_si = MagicMock()
+        fake_subprocess = SimpleNamespace(
+            STARTUPINFO=MagicMock(return_value=fake_si),
+            STARTF_USESHOWWINDOW=0x00000001,
+            SW_HIDE=0,
+        )
+        with (
+            patch.object(quota_widget.sys, "platform", "win32"),
+            patch.object(quota_widget, "NO_WINDOW", 0x08000000),
+            patch.object(quota_widget, "subprocess", fake_subprocess),
+        ):
+            fake_si.dwFlags = 0
+            kwargs = quota_widget._hidden_subprocess_kwargs()
+            self.assertEqual(kwargs["creationflags"], 0x08000000)
+            self.assertIs(kwargs["startupinfo"], fake_si)
+            self.assertEqual(fake_si.dwFlags, 0x00000001)
+            self.assertEqual(fake_si.wShowWindow, 0)
+
+        for plat in ("linux", "darwin"):
+            with patch.object(quota_widget.sys, "platform", plat):
+                self.assertEqual(quota_widget._hidden_subprocess_kwargs(), {})
+
+    def test_run_cli_passes_hidden_subprocess_kwargs(self):
+        from types import SimpleNamespace
+        import quota_widget
+
+        sentinel_si = object()
+        fake_reply = SimpleNamespace(returncode=0, stdout="ok")
+        with (
+            patch("quota_widget.shutil.which", return_value="claude"),
+            patch("quota_widget._hidden_subprocess_kwargs", return_value={
+                "creationflags": 0x08000000,
+                "startupinfo": sentinel_si,
+            }),
+            patch("quota_widget.subprocess.run", return_value=fake_reply) as mock_run,
+        ):
+            out = quota_widget.run_cli("claude", ["-p", "/usage"])
+
+        self.assertEqual(out, "ok")
+        mock_run.assert_called_once()
+        kw = mock_run.call_args.kwargs
+        self.assertEqual(kw["creationflags"], 0x08000000)
+        self.assertIs(kw["startupinfo"], sentinel_si)
+
 
 if __name__ == "__main__":
     unittest.main()

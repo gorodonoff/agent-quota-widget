@@ -42,6 +42,16 @@ CODEX_TIMEOUT = 30
 CLI_TIMEOUT = 30
 REFRESH_MINUTES = DEFAULT_REFRESH_MINUTES
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hidden_subprocess_kwargs() -> dict:
+    """Return platform-specific kwargs to suppress child console windows on Windows."""
+    if sys.platform != "win32":
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = subprocess.SW_HIDE
+    return {"creationflags": NO_WINDOW, "startupinfo": startupinfo}
 CLAUDE_WINDOW = re.compile(
     r"^(Current (?:session|week)(?: \([\w /+.-]+\))?):\s*(\d{1,3}(?:\.\d+)?)% used"
     r"(?:\s*·\s*resets\s+([^\r\n]{1,100}))?$",
@@ -247,7 +257,7 @@ def _read_codex_once(executable: str) -> tuple[Window, ...]:
     with subprocess.Popen(
         [executable, "app-server"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+        text=True, encoding="utf-8", errors="replace", **_hidden_subprocess_kwargs(),
     ) as process:
         lines: Queue = Queue()
 
@@ -326,7 +336,7 @@ def run_cli(executable: str, args: list[str]) -> str:
         raise SourceError("CLI executable is missing from PATH.")
     reply = subprocess.run(
         [path, *args], stdin=subprocess.DEVNULL, capture_output=True, timeout=CLI_TIMEOUT,
-        text=True, encoding="utf-8", errors="replace", creationflags=NO_WINDOW,
+        text=True, encoding="utf-8", errors="replace", **_hidden_subprocess_kwargs(),
         cwd=Path(__file__).resolve().parent,
     )
     if reply.returncode != 0:
@@ -336,7 +346,13 @@ def run_cli(executable: str, args: list[str]) -> str:
 
 def read_claude() -> tuple[Window, ...]:
     return parse_claude(run_cli("claude", [
-        "-p", "/usage", "--permission-mode", "plan", "--strict-mcp-config", "--tools", "", "--output-format", "json",
+        "-p", "/usage",
+        "--permission-mode", "plan",
+        "--strict-mcp-config",
+        "--tools", "",
+        "--settings", '{"disableAllHooks":true}',
+        "--no-session-persistence",
+        "--output-format", "json",
     ]))
 
 
