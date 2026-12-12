@@ -42,6 +42,23 @@ class QuotaWidgetTests(unittest.TestCase):
             Window("Current week (Opus)", 3, "used", None),
         ))
 
+    def test_claude_reads_windows_with_elapsed_segments_before_reset(self):
+        session_reset = datetime(2026, 12, 12, 16, 10, tzinfo=timezone.utc)
+        week_reset = datetime(2026, 12, 15, 1, 0, tzinfo=timezone.utc)
+        windows = parse_claude(json.dumps({
+            "type": "result", "subtype": "success", "is_error": False,
+            "result": "Current session: 14% used · 38m of 5h · resets Dec 12, 4:10pm (UTC)\n"
+                      "Current week (all models): 86% used · day 5 of 7 · resets Dec 15, 1am (UTC)\n"
+                      "Current week (Opus): 0% used · day 5 of 7\n"
+                      "Current week (Sonnet): 5% used · day 5 of 7 · resets Dec 15, 1am (UTC) · extra",
+        }), datetime(2026, 12, 12, 11, 45, tzinfo=timezone.utc))
+        self.assertEqual(windows, (
+            Window("Current session", 14, "used", format_time(session_reset.astimezone()), session_reset),
+            Window("Current week (all models)", 86, "used", format_time(week_reset.astimezone()), week_reset),
+            Window("Current week (Opus)", 0, "used", None, None),
+            Window("Current week (Sonnet)", 5, "used", format_time(week_reset.astimezone()), week_reset),
+        ))
+
     def test_claude_reset_falls_back_to_local_timezone_without_tzdata(self):
         from zoneinfo import ZoneInfoNotFoundError
         from quota_dashboard import reset_description

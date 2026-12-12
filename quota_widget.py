@@ -54,7 +54,8 @@ def _hidden_subprocess_kwargs() -> dict:
     return {"creationflags": NO_WINDOW, "startupinfo": startupinfo}
 CLAUDE_WINDOW = re.compile(
     r"^(Current (?:session|week)(?: \([\w /+.-]+\))?):\s*(\d{1,3}(?:\.\d+)?)% used"
-    r"(?:\s*·\s*resets\s+([^\r\n]{1,100}))?$",
+    r"(?:(?:\s*·\s*[^·\r\n]+)*?\s*·\s*resets\s+([^·\r\n]{1,100})(?:\s*·\s*[^·\r\n]+)*"
+    r"|(?:\s*·\s*[^·\r\n]+)*)$",
     re.IGNORECASE,
 )
 AGY_WINDOWS = {"Weekly Limit Remaining": "Weekly", "Five Hour Limit Remaining": "5-hour"}
@@ -179,8 +180,9 @@ def parse_claude(stdout: str, checked_at: datetime | None = None) -> tuple[Windo
     for line in reply.get("result", "").splitlines():
         match = CLAUDE_WINDOW.fullmatch(line.strip())
         if match and 0 <= float(match[2]) <= 100:
-            reset_at = claude_reset_at(match[3], checked_at)
-            reset = format_time(reset_at.astimezone()) if reset_at else match[3]
+            raw_reset = match[3].strip() if match[3] else None
+            reset_at = claude_reset_at(raw_reset, checked_at)
+            reset = format_time(reset_at.astimezone()) if reset_at else raw_reset
             windows.append(Window(match[1], float(match[2]), "used", reset, reset_at))
     windows.sort(key=window_sort_key)
     return tuple(windows)
