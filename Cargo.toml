@@ -6,9 +6,20 @@ license = "MIT"
 description = "Cross-platform desktop quota monitor for Codex, Claude Code, and Google Antigravity"
 
 [dependencies]
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "rustls-tls"] }
+notify-rust = "4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tray-icon = "0.21"
+ureq = { version = "3", features = ["json"] }
 which = "7"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -1,6 +1,7 @@
 // Stage 1 exposes storage and alert rules ahead of Stage 2 background polling/notifications.
 #![allow(dead_code)]
 
+use crate::model::{Basis, Reading, Window};
 use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -63,6 +64,95 @@ pub fn channels_path() -> PathBuf {
 #[allow(dead_code)]
 pub fn preferences_path() -> PathBuf {
     config_dir().join("preferences.json")
+}
+
+pub fn readings_cache_path() -> PathBuf {
+    config_dir().join("last_readings.json")
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedWindowDisk {
+    label: String,
+    percent: f64,
+    basis: String,
+    reset: Option<String>,
+    reset_at: Option<String>,
+    key: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct CachedReadingDisk {
+    source: String,
+    checked_at: String,
+    windows: Vec<CachedWindowDisk>,
+}
+
+pub fn save_cached_readings(path: &Path, readings: &BTreeMap<String, Reading>) -> io::Result<()> {
+    let mut payload = Vec::new();
+    for reading in readings.values() {
+        if reading.error.is_some() || reading.windows.is_empty() {
+            continue;
+        }
+        let windows = reading
+            .windows
+            .iter()
+            .map(|w| CachedWindowDisk {
+                label: w.label.clone(),
+                percent: w.percent,
+                basis: match w.basis {
+                    Basis::Used => "used".into(),
+                    Basis::Remaining => "remaining".into(),
+                },
+                reset: w.reset.clone(),
+                reset_at: w.reset_at.map(|dt| dt.to_rfc3339()),
+                key: w.key.clone(),
+            })
+            .collect();
+        payload.push(CachedReadingDisk {
+            source: reading.source.clone(),
+            checked_at: reading.checked_at.to_rfc3339(),
+            windows,
+        });
+    }
+    atomic_write_json(path, &payload, false)
+}
+
+pub fn load_cached_readings(path: &Path) -> BTreeMap<String, Reading> {
+    let mut loaded = BTreeMap::new();
+    let Ok(raw_text) = fs::read_to_string(path) else {
+        return loaded;
+    };
+    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&raw_text) else {
+        return loaded;
+    };
+    for entry in entries {
+        let Ok(disk) = serde_json::from_value::<CachedReadingDisk>(entry) else {
+            continue;
+        };
+        let Ok(checked_at) = DateTime::parse_from_rfc3339(&disk.checked_at) else {
+            continue;
+        };
+        let mut windows = Vec::new();
+        for w in disk.windows {
+            let basis = match w.basis.as_str() {
+                "used" => Basis::Used,
+                "remaining" => Basis::Remaining,
+                _ => continue,
+            };
+            let reset_at = w
+                .reset_at
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok());
+            windows.push(Window::new(w.label, w.percent, basis, w.reset, reset_at, w.key));
+        }
+        if !windows.is_empty() {
+            loaded.insert(
+                disk.source.clone(),
+                Reading::ok(disk.source, checked_at, windows),
+            );
+        }
+    }
+    loaded
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8], restricted_unix: bool) -> io::Result<()> {
@@ -558,6 +648,33 @@ mod tests {
         assert!(alerts_path().ends_with("alerts.json"));
         assert!(channels_path().ends_with("channels.json"));
         assert!(preferences_path().ends_with("preferences.json"));
+        assert!(readings_cache_path().ends_with("last_readings.json"));
+
+        let cache_file = dir.join("last_readings.json");
+        let checked = DateTime::parse_from_rfc3339("2026-12-12T14:15:00+02:00").unwrap();
+        let reset_at = DateTime::parse_from_rfc3339("2026-12-12T16:30:00+02:00").unwrap();
+        let mut cached_map = BTreeMap::new();
+        cached_map.insert(
+            "Codex".into(),
+            Reading::ok(
+                "Codex",
+                checked,
+                vec![Window::new(
+                    "5-hour",
+                    49.0,
+                    Basis::Used,
+                    Some("2026-12-12 16:30+02:00".into()),
+                    Some(reset_at),
+                    Some("primary".into()),
+                )],
+            ),
+        );
+        save_cached_readings(&cache_file, &cached_map).unwrap();
+        let loaded_cache = load_cached_readings(&cache_file);
+        assert_eq!(loaded_cache, cached_map);
+
+        fs::write(&cache_file, "{not valid json").unwrap();
+        assert!(load_cached_readings(&cache_file).is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }
