@@ -1,5 +1,7 @@
 """Cross-platform Tkinter presentation for the Agent Quotas Bento dashboard."""
 
+from __future__ import annotations
+
 from datetime import datetime, timedelta
 import sys
 import tkinter as tk

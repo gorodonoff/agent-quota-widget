@@ -1,5 +1,7 @@
 """Read subscription quota windows from the locally signed-in Windows clients."""
 
+from __future__ import annotations
+
 import argparse
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
