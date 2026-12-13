@@ -212,6 +212,10 @@ fn desired_dashboard_height(tiles: &[TileView], cols: usize, show_cards_panel: b
     height.clamp(220.0, 860.0)
 }
 
+fn needs_window_resize(cur_w: f32, cur_h: f32, target_w: f32, target_h: f32) -> bool {
+    (cur_w - target_w).abs() >= 2.0 || (cur_h - target_h).abs() >= 2.0
+}
+
 pub fn format_ui_reset(window: &Window, today: NaiveDate) -> String {
     if let Some(reset_at) = window.reset_at {
         let local_dt = reset_at.with_timezone(&Local);
@@ -393,6 +397,7 @@ struct App {
     alerts_subtab: AlertsSubTab,
     show_cards_panel: bool,
     window_width: f32,
+    window_height: f32,
     last_cols: usize,
     prefs: Preferences,
     rules: AlertRulesMap,
@@ -426,12 +431,14 @@ impl App {
         let window_width = prefs.window.width.unwrap_or(330).max(310) as f32;
         let initial_tiles = build_tiles(&prefs, &latest_readings, &last_success);
         let initial_cols = columns_for_width(window_width, initial_tiles.len());
+        let initial_height = desired_dashboard_height(&initial_tiles, initial_cols, false);
 
         let mut app = Self {
             tab: Tab::Dashboard,
             alerts_subtab: AlertsSubTab::Thresholds,
             show_cards_panel: false,
             window_width,
+            window_height: initial_height,
             last_cols: initial_cols,
             prefs,
             rules,
@@ -537,6 +544,10 @@ impl App {
         let target_h = desired_dashboard_height(&tiles, cols, self.show_cards_panel);
         let width = self.window_width.max(310.0);
         self.last_cols = cols;
+        if !needs_window_resize(self.window_width, self.window_height, width, target_h) {
+            return Task::none();
+        }
+        self.window_height = target_h;
         self.prefs.window.height = Some(target_h.round() as i32);
         self.persist_prefs();
         window::get_latest()
@@ -723,6 +734,7 @@ impl App {
                     return Task::none();
                 }
                 self.window_width = size.width;
+                self.window_height = size.height;
                 self.prefs.window.width = Some(size.width.round() as i32);
                 self.prefs.window.height = Some(size.height.round() as i32);
                 let visible_count = self
@@ -1975,5 +1987,13 @@ mod tests {
             validate_window_position(5000, 200, 310, 478, bounds),
             None
         );
+    }
+
+    #[test]
+    fn needs_window_resize_skips_unchanged_dimensions() {
+        assert!(!needs_window_resize(310.0, 478.0, 310.0, 478.0));
+        assert!(!needs_window_resize(310.5, 478.9, 310.0, 478.0));
+        assert!(needs_window_resize(310.0, 478.0, 310.0, 480.0));
+        assert!(needs_window_resize(310.0, 478.0, 312.5, 478.0));
     }
 }
