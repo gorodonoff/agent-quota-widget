@@ -56,6 +56,63 @@ pub fn build_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
     (rgba, SIZE, SIZE)
 }
 
+/// Builds a 32x32 32-bit BGRA `.ico` file directly from the generated RGBA icon.
+pub fn build_ico_bytes() -> Vec<u8> {
+    let (rgba, width, height) = build_tray_icon_rgba();
+    let w = width as usize;
+    let h = height as usize;
+    let xor_len = w * h * 4;
+    let and_row_bytes = ((w + 31) / 32) * 4;
+    let and_len = and_row_bytes * h;
+    let dib_header_len = 40usize;
+    let image_bytes = dib_header_len + xor_len + and_len;
+    let image_offset = 6usize + 16usize;
+
+    let mut out = Vec::with_capacity(image_offset + image_bytes);
+
+    // ICONDIR (6 bytes)
+    out.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+
+    // ICONDIRENTRY (16 bytes)
+    out.push(if width >= 256 { 0 } else { width as u8 });
+    out.push(if height >= 256 { 0 } else { height as u8 });
+    out.push(0); // color count
+    out.push(0); // reserved
+    out.extend_from_slice(&1u16.to_le_bytes()); // planes
+    out.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    out.extend_from_slice(&(image_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&(image_offset as u32).to_le_bytes());
+
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&(dib_header_len as u32).to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&((height * 2) as i32).to_le_bytes()); // XOR + AND height
+    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
+    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
+    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
+    out.extend_from_slice(&((xor_len + and_len) as u32).to_le_bytes()); // biSizeImage
+    out.extend_from_slice(&0i32.to_le_bytes()); // biXPelsPerMeter
+    out.extend_from_slice(&0i32.to_le_bytes()); // biYPelsPerMeter
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrUsed
+    out.extend_from_slice(&0u32.to_le_bytes()); // biClrImportant
+
+    // XOR mask: bottom-up rows in BGRA order
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            out.push(rgba[idx + 2]);
+            out.push(rgba[idx + 1]);
+            out.push(rgba[idx]);
+            out.push(rgba[idx + 3]);
+        }
+    }
+
+    // AND mask: zeroed since alpha channel carries transparency
+    out.resize(out.len() + and_len, 0);
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +137,20 @@ mod tests {
         assert_eq!(px(8, 20), &[0x10, 0xB9, 0x81, 0xFF]);
         assert_eq!(px(15, 20), &[0xF5, 0x9E, 0x0B, 0xFF]);
         assert_eq!(px(22, 20), &[0xF4, 0x3F, 0x5E, 0xFF]);
+    }
+
+    #[test]
+    fn ico_bytes_has_valid_header_and_size() {
+        let ico = build_ico_bytes();
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(ico[6], 32);
+        assert_eq!(ico[7], 32);
+        assert_eq!(ico.len(), 22 + 40 + 4096 + 128);
+        let dib_size = u32::from_le_bytes([ico[22], ico[23], ico[24], ico[25]]);
+        let dib_w = i32::from_le_bytes([ico[26], ico[27], ico[28], ico[29]]);
+        let dib_h = i32::from_le_bytes([ico[30], ico[31], ico[32], ico[33]]);
+        assert_eq!(dib_size, 40);
+        assert_eq!(dib_w, 32);
+        assert_eq!(dib_h, 64);
     }
 }
