@@ -175,21 +175,21 @@ pub fn columns_for_width(window_width: f32, tile_count: usize) -> usize {
 }
 
 fn tile_estimated_height(tile: &TileView) -> f32 {
-    let mut h = 44.0;
+    let mut h = 48.0;
     if tile.error_note.is_some() {
         h += 20.0;
     }
     if tile.windows.is_empty() {
         h += 20.0;
     } else {
-        h += 38.0 * (tile.windows.len() as f32);
+        h += 40.0 * (tile.windows.len() as f32);
     }
     h
 }
 
 fn desired_dashboard_height(tiles: &[TileView], cols: usize, show_cards_panel: bool) -> f32 {
     let cols = cols.max(1);
-    let mut height = 104.0;
+    let mut height = 112.0;
     if show_cards_panel {
         height += 170.0;
     }
