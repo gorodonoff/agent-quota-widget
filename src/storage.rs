@@ -519,7 +519,7 @@ pub fn load_preferences(path: &Path) -> Preferences {
             .collect();
         prefs.hidden_tiles = normalize_hidden_tiles(&items);
     }
-    if let Some(win_val) = map.get("window") {
+    if let Some(win_val) = map.get("rust_window") {
         if let Ok(win) = serde_json::from_value::<WindowState>(win_val.clone()) {
             prefs.window = win;
         }
@@ -556,7 +556,7 @@ pub fn save_preferences(path: &Path, prefs: &Preferences) -> io::Result<()> {
         serde_json::to_value(normalize_hidden_tiles(&prefs.hidden_tiles)).unwrap(),
     );
     map.insert(
-        "window".into(),
+        "rust_window".into(),
         serde_json::to_value(&prefs.window).unwrap(),
     );
 

@@ -12,11 +12,11 @@ use crate::storage::{
 use chrono::Local;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::process::{Command, ExitCode};
+use std::process::{Child, Command, ExitCode};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -164,7 +164,29 @@ fn pump_native_events() {
     }
 }
 
-pub fn run_tray_daemon(allow_multiple: bool) -> ExitCode {
+fn spawn_gui_if_needed(gui_child: &mut Option<Child>) {
+    if let Some(child) = gui_child.as_mut() {
+        match child.try_wait() {
+            Ok(None) => return,
+            Ok(Some(_)) | Err(_) => *gui_child = None,
+        }
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["--gui", "--allow-multiple"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(child) = cmd.spawn() {
+        *gui_child = Some(child);
+    }
+}
+
+pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCode {
     let _guard = if allow_multiple {
         None
     } else {
@@ -197,6 +219,7 @@ pub fn run_tray_daemon(allow_multiple: bool) -> ExitCode {
         format!("Status: cached ({} sources)", initial_readings.len())
     };
     let status_item = MenuItem::new(&initial_status, false, None);
+    let open_dashboard_item = MenuItem::new("Open Dashboard", true, None);
     let refresh_item = MenuItem::new("Refresh now", true, None);
     let test_notify_item = MenuItem::new("Test notification", true, None);
     let open_config_item = MenuItem::new("Open config folder", true, None);
@@ -204,6 +227,7 @@ pub fn run_tray_daemon(allow_multiple: bool) -> ExitCode {
 
     let menu = Menu::new();
     let _ = menu.append_items(&[
+        &open_dashboard_item,
         &status_item,
         &PredefinedMenuItem::separator(),
         &refresh_item,
@@ -288,6 +312,12 @@ pub fn run_tray_daemon(allow_multiple: bool) -> ExitCode {
     });
 
     let menu_rx = MenuEvent::receiver();
+    let tray_rx = TrayIconEvent::receiver();
+    let mut gui_child: Option<Child> = None;
+    if open_gui_on_start {
+        spawn_gui_if_needed(&mut gui_child);
+    }
+
     loop {
         pump_native_events();
 
@@ -296,10 +326,22 @@ pub fn run_tray_daemon(allow_multiple: bool) -> ExitCode {
             status_item.set_text(update.status_label);
         }
 
+        while let Ok(tray_event) = tray_rx.try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                ..
+            } = tray_event
+            {
+                spawn_gui_if_needed(&mut gui_child);
+            }
+        }
+
         if let Ok(event) = menu_rx.try_recv() {
             if event.id == quit_item.id() {
                 let _ = cmd_tx.send(WorkerCmd::Quit);
                 break;
+            } else if event.id == open_dashboard_item.id() {
+                spawn_gui_if_needed(&mut gui_child);
             } else if event.id == refresh_item.id() {
                 status_item.set_text("Status: refreshing...");
                 let _ = cmd_tx.send(WorkerCmd::RefreshNow);

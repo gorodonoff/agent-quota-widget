@@ -1,4 +1,5 @@
 mod alerts;
+mod gui;
 mod icon;
 mod instance;
 mod model;
@@ -54,16 +55,22 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("agent-quota-widget (Rust)");
         println!(
-            "Usage: agent-quota-widget [--snapshot | --tray | --test-notify] [--allow-multiple]"
+            "Usage: agent-quota-widget [--snapshot | --gui | --tray | --test-notify] [--allow-multiple]"
         );
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--snapshot") {
         return print_snapshot();
     }
+    if args.iter().any(|a| a == "--gui") {
+        return gui::run_gui();
+    }
     if args.iter().any(|a| a == "--test-notify") {
         return test_notifications();
     }
+    if args.iter().any(|a| a == "--tray") {
+        return tray::run_tray_daemon(allow_multiple, false);
+    }
 
-    tray::run_tray_daemon(allow_multiple)
+    tray::run_tray_daemon(allow_multiple, true)
 }
