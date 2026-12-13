@@ -26,8 +26,8 @@ mod platform {
         }
     }
 
-    pub fn acquire() -> Option<Guard> {
-        let name: Vec<u16> = "Local\\AgentQuotasWidgetRust\0".encode_utf16().collect();
+    pub fn acquire(mutex_name: &str, _unix_name: &str) -> Option<Guard> {
+        let name: Vec<u16> = format!("{}\0", mutex_name).encode_utf16().collect();
         let handle = unsafe { CreateMutexW(std::ptr::null(), 1, name.as_ptr()) };
         if handle.is_null() {
             return None;
@@ -52,12 +52,12 @@ mod platform {
         _file: File,
     }
 
-    pub fn acquire() -> Option<Guard> {
+    pub fn acquire(_mutex_name: &str, unix_name: &str) -> Option<Guard> {
         let dir = config_dir();
         if fs::create_dir_all(&dir).is_err() {
             return None;
         }
-        let lock_path = dir.join("instance.lock");
+        let lock_path = dir.join(unix_name);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
@@ -77,7 +77,7 @@ mod platform {
 mod platform {
     pub struct Guard;
 
-    pub fn acquire() -> Option<Guard> {
+    pub fn acquire(_mutex_name: &str, _unix_name: &str) -> Option<Guard> {
         Some(Guard)
     }
 }
@@ -88,6 +88,34 @@ pub struct InstanceGuard {
 
 impl InstanceGuard {
     pub fn acquire() -> Option<Self> {
-        platform::acquire().map(|inner| Self { _inner: inner })
+        platform::acquire("Local\\AgentQuotasWidgetRust", "instance.lock")
+            .map(|inner| Self { _inner: inner })
+    }
+
+    pub fn acquire_gui() -> Option<Self> {
+        platform::acquire("Local\\AgentQuotasWidgetRustGui", "gui.lock")
+            .map(|inner| Self { _inner: inner })
     }
 }
+
+#[cfg(windows)]
+pub fn focus_existing_gui_window() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    let title: Vec<u16> = "Agent Quotas\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        if !hwnd.is_null() {
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                ShowWindow(hwnd, SW_SHOW);
+            }
+            SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn focus_existing_gui_window() {}

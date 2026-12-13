@@ -164,10 +164,13 @@ fn pump_native_events() {
     }
 }
 
-fn spawn_gui_if_needed(gui_child: &mut Option<Child>) {
+fn spawn_gui_if_needed(gui_child: &mut Option<Child>, allow_multiple: bool) {
     if let Some(child) = gui_child.as_mut() {
         match child.try_wait() {
-            Ok(None) => return,
+            Ok(None) => {
+                crate::instance::focus_existing_gui_window();
+                return;
+            }
             Ok(Some(_)) | Err(_) => *gui_child = None,
         }
     }
@@ -175,7 +178,10 @@ fn spawn_gui_if_needed(gui_child: &mut Option<Child>) {
         return;
     };
     let mut cmd = Command::new(exe);
-    cmd.args(["--gui", "--allow-multiple"]);
+    cmd.arg("--gui");
+    if allow_multiple {
+        cmd.arg("--allow-multiple");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -193,6 +199,7 @@ pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCod
         match InstanceGuard::acquire() {
             Some(g) => Some(g),
             None => {
+                crate::instance::focus_existing_gui_window();
                 eprintln!("Agent Quotas is already running.");
                 return ExitCode::SUCCESS;
             }
@@ -315,7 +322,7 @@ pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCod
     let tray_rx = TrayIconEvent::receiver();
     let mut gui_child: Option<Child> = None;
     if open_gui_on_start {
-        spawn_gui_if_needed(&mut gui_child);
+        spawn_gui_if_needed(&mut gui_child, allow_multiple);
     }
 
     loop {
@@ -332,7 +339,7 @@ pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCod
                 ..
             } = tray_event
             {
-                spawn_gui_if_needed(&mut gui_child);
+                spawn_gui_if_needed(&mut gui_child, allow_multiple);
             }
         }
 
@@ -341,7 +348,7 @@ pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCod
                 let _ = cmd_tx.send(WorkerCmd::Quit);
                 break;
             } else if event.id == open_dashboard_item.id() {
-                spawn_gui_if_needed(&mut gui_child);
+                spawn_gui_if_needed(&mut gui_child, allow_multiple);
             } else if event.id == refresh_item.id() {
                 status_item.set_text("Status: refreshing...");
                 let _ = cmd_tx.send(WorkerCmd::RefreshNow);
@@ -362,6 +369,10 @@ pub fn run_tray_daemon(allow_multiple: bool, open_gui_on_start: bool) -> ExitCod
         std::thread::sleep(Duration::from_millis(40));
     }
 
+    if let Some(mut child) = gui_child.take() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     drop(tray);
     let _ = worker.join();
     ExitCode::SUCCESS

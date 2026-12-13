@@ -130,6 +130,7 @@ fn install_shortcut_for_exe(
             "$ws = New-Object -ComObject WScript.Shell".to_string(),
             format!("$sc = $ws.CreateShortcut({})", ps_quote(&link_path.to_string_lossy())),
             format!("$sc.TargetPath = {}", ps_quote(&exe.to_string_lossy())),
+            "$sc.Arguments = ''".to_string(),
             format!("$sc.WorkingDirectory = {}", ps_quote(&work_dir.to_string_lossy())),
             "$sc.Description = 'Agent Quotas subscription dashboard'".to_string(),
             format!(

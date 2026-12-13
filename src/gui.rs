@@ -719,6 +719,9 @@ impl App {
             }
             Message::WindowLevelApplied => Task::none(),
             Message::WindowResized(size) => {
+                if size.width < 200.0 || size.height < 150.0 {
+                    return Task::none();
+                }
                 self.window_width = size.width;
                 self.prefs.window.width = Some(size.width.round() as i32);
                 self.prefs.window.height = Some(size.height.round() as i32);
@@ -736,6 +739,13 @@ impl App {
                 Task::none()
             }
             Message::WindowMoved(pos) => {
+                if pos.x <= -10_000.0
+                    || pos.y <= -10_000.0
+                    || pos.x >= 20_000.0
+                    || pos.y >= 20_000.0
+                {
+                    return Task::none();
+                }
                 self.prefs.window.x = Some(pos.x.round() as i32);
                 self.prefs.window.y = Some(pos.y.round() as i32);
                 self.persist_prefs();
@@ -1718,7 +1728,64 @@ fn account_row<'a>(provider: &'static str, hint: &'a str, muted: Color) -> Eleme
     .into()
 }
 
-pub fn run_gui() -> ExitCode {
+#[cfg(windows)]
+fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if vw <= 0 || vh <= 0 {
+            None
+        } else {
+            Some((vx, vy, vw, vh))
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn virtual_screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+pub fn validate_window_position(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    bounds: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32)> {
+    if x <= -10_000 || y <= -10_000 || x >= 20_000 || y >= 20_000 {
+        return None;
+    }
+    if let Some((vx, vy, vw, vh)) = bounds {
+        if vw > 0
+            && vh > 0
+            && (x + width < vx + 60 || x > vx + vw - 60 || y + height < vy + 40 || y > vy + vh - 40)
+        {
+            return None;
+        }
+    }
+    Some((x, y))
+}
+
+pub fn run_gui(allow_multiple: bool) -> ExitCode {
+    let _gui_guard = if allow_multiple {
+        None
+    } else {
+        match crate::instance::InstanceGuard::acquire_gui() {
+            Some(g) => Some(g),
+            None => {
+                crate::instance::focus_existing_gui_window();
+                return ExitCode::SUCCESS;
+            }
+        }
+    };
+
     let prefs = load_preferences(&preferences_path());
     let cached = load_cached_readings(&readings_cache_path());
     let width = prefs.window.width.unwrap_or(330).max(310) as f32;
@@ -1726,7 +1793,18 @@ pub fn run_gui() -> ExitCode {
     let initial_cols = columns_for_width(width, initial_tiles.len());
     let height = desired_dashboard_height(&initial_tiles, initial_cols, false);
     let position = match (prefs.window.x, prefs.window.y) {
-        (Some(x), Some(y)) => window::Position::Specific(Point::new(x as f32, y as f32)),
+        (Some(x), Some(y)) => {
+            match validate_window_position(
+                x,
+                y,
+                width.round() as i32,
+                height.round() as i32,
+                virtual_screen_bounds(),
+            ) {
+                Some((vx, vy)) => window::Position::Specific(Point::new(vx as f32, vy as f32)),
+                None => window::Position::Centered,
+            }
+        }
         _ => window::Position::Centered,
     };
     let level = if prefs.window.topmost {
@@ -1872,5 +1950,30 @@ mod tests {
         assert_eq!(tiles[0].windows.len(), 1);
         assert_eq!(tiles[0].windows[0].0, "Weekly");
         assert_eq!(tiles[2].windows[0].0, "5-hour");
+    }
+
+    #[test]
+    fn validate_window_position_accepts_visible_and_rejects_minimized_or_offscreen() {
+        let bounds = Some((-1920, 0, 3840, 1080));
+        assert_eq!(
+            validate_window_position(120, 80, 330, 480, bounds),
+            Some((120, 80))
+        );
+        assert_eq!(
+            validate_window_position(-547, 152, 330, 480, bounds),
+            Some((-547, 152))
+        );
+        assert_eq!(
+            validate_window_position(-21333, -21333, 310, 478, bounds),
+            None
+        );
+        assert_eq!(
+            validate_window_position(-32000, -32000, 310, 478, None),
+            None
+        );
+        assert_eq!(
+            validate_window_position(5000, 200, 310, 478, bounds),
+            None
+        );
     }
 }

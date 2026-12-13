@@ -120,7 +120,7 @@ fn main() -> ExitCode {
         return print_snapshot();
     }
     if args.iter().any(|a| a == "--gui") {
-        return gui::run_gui();
+        return gui::run_gui(allow_multiple);
     }
     if args.iter().any(|a| a == "--test-notify") {
         return test_notifications();
