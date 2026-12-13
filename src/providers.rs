@@ -429,6 +429,7 @@ impl Drop for ChildGuard {
 fn read_codex_once(executable: &Path) -> Result<Vec<Window>, SourceError> {
     let mut cmd = Command::new(executable);
     cmd.arg("app-server")
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -548,12 +549,10 @@ pub fn run_cli(executable: &str, args: &[&str]) -> Result<String, SourceError> {
         .map_err(|_| SourceError("CLI executable is missing from PATH.".into()))?;
     let mut cmd = Command::new(path);
     cmd.args(args)
+        .current_dir(std::env::temp_dir())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Ok(cwd) = std::env::current_dir() {
-        cmd.current_dir(cwd);
-    }
     apply_hidden_flags(&mut cmd);
 
     let mut child = cmd

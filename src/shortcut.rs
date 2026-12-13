@@ -126,6 +126,7 @@ fn install_shortcut_for_exe(
                 format!("Failed to create shortcut folder {}: {}", parent.display(), err)
             })?;
         }
+        let _ = fs::remove_file(&link_path);
         let script = [
             "$ws = New-Object -ComObject WScript.Shell".to_string(),
             format!("$sc = $ws.CreateShortcut({})", ps_quote(&link_path.to_string_lossy())),
